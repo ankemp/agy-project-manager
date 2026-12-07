@@ -1,0 +1,20 @@
+{
+  "name": "agy-project-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Global Antigravity MCP App plugin for inspecting projects and cleanly deleting environments, git worktrees, and cruft.",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "test": "node --test test/*.test.mjs",
+    "start": "node src/server/index.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

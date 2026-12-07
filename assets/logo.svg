@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <!-- Folder outline with ~10% outer margin (x: 14..114, y: 20..108) -->
+  <path
+    d="M18 30C18 24.477 22.477 20 28 20H49.172C51.824 20 54.368 21.054 56.243 22.929L62.314 29H100C105.523 29 110 33.477 110 39V98C110 103.523 105.523 108 100 108H28C22.477 108 18 103.523 18 98V30Z"
+    fill="#14B8A6"
+    fill-opacity="0.14"
+    stroke="#0D9488"
+    stroke-width="6"
+    stroke-linejoin="round"
+  />
+  <!-- Git branch / worktree icon inside folder -->
+  <path
+    d="M46 53V86M46 74C46 66 56 64 66 64H76"
+    stroke="#14B8A6"
+    stroke-width="6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="46" cy="49" r="7" fill="#14B8A6" stroke="#0F766E" stroke-width="3" />
+  <circle cx="46" cy="88" r="7" fill="#14B8A6" stroke="#0F766E" stroke-width="3" />
+  <circle cx="82" cy="64" r="7" fill="#2DD4BF" stroke="#0F766E" stroke-width="3" />
+</svg>
