@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AGY Project Manager</title>
+    <style>/*__INLINE_CSS__*/</style>
+  </head>
+  <body>
+    <main id="app" class="app-shell">
+      <header class="app-header">
+        <div class="header-top">
+          <div class="header-title-group">
+            <h1 class="app-title">Projects</h1>
+            <div id="summary-pills" class="summary-pills" aria-label="Summary counts"></div>
+          </div>
+          <div class="header-actions">
+            <button
+              id="cruft-jump-btn"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              title="Jump to orphaned worktrees and disk cruft"
+            >
+              Cruft <span id="cruft-badge-count" class="count-pill">0</span>
+            </button>
+            <button
+              id="refresh-btn"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              title="Refresh projects, git statuses, and cruft"
+            >
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div class="header-search">
+          <label class="sr-only" for="filter-input">Filter projects, environments, or branches</label>
+          <input
+            id="filter-input"
+            type="search"
+            class="search-input"
+            placeholder="Filter projects, environments, branches..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button
+            id="filter-clear-btn"
+            type="button"
+            class="btn btn-ghost btn-xs hidden"
+            aria-label="Clear filter"
+          >
+            Clear
+          </button>
+        </div>
+      </header>
+
+      <section id="banners-region" class="banners-region" aria-live="polite"></section>
+      <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+      <section id="content-region" class="content-region">
+        <div class="skeleton-stack" aria-label="Loading projects">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+      </section>
+    </main>
+
+    <div
+      id="confirm-modal"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modal-title"
+    >
+      <div class="modal-panel" id="modal-panel"></div>
+    </div>
+
+    <script>/*__INLINE_JS__*/</script>
+  </body>
+</html>
