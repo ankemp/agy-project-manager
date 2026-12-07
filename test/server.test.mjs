@@ -1,0 +1,340 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile as execFileCb } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson } from './helpers.mjs';
+import { pathToFileUri } from '../src/core/paths.mjs';
+import { createMcpServer, APP_RESOURCE_URI, APP_MIME_TYPE } from '../src/server/server.mjs';
+
+const execFile = promisify(execFileCb);
+
+async function connectTestPair(serverOptions) {
+  const server = createMcpServer(serverOptions);
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    server,
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+test('MCP server enforces app-only visibility on destructive tools, registers entrypoints, and serves UI resource', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', { withRemote: true });
+    await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1',
+      name: 'pulse',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+    });
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      const { tools } = await conn.client.listTools();
+      const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+
+      // Entrypoints on open_project_manager
+      assert.equal(byName.open_project_manager._meta?.ui?.resourceUri, APP_RESOURCE_URI);
+      assert.deepEqual(byName.open_project_manager._meta?.['com.google.antigravity/ui']?.entrypoints, [
+        { type: 'aux_pane', title: 'Projects' },
+        { type: 'global', title: 'Projects' },
+      ]);
+      assert.equal(byName.list_projects._meta?.ui?.visibility, undefined);
+
+      // All destructive/state tools strictly app-only
+      for (const name of ['app_get_state', 'app_delete_environment', 'app_prune_orphans', 'app_cleanup_cruft']) {
+        assert.deepEqual(byName[name]._meta?.ui?.visibility, ['app'], `${name} must be app-only`);
+      }
+
+      // Resource serves text/html;profile=mcp-app and re-reads from disk dynamically
+      const { resources } = await conn.client.listResources();
+      assert.ok(resources.some((r) => r.uri === APP_RESOURCE_URI && r.mimeType === APP_MIME_TYPE));
+
+      const res = await conn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.equal(res.contents[0].mimeType, APP_MIME_TYPE);
+      assert.match(res.contents[0].text, /OK/);
+
+      await fs.writeFile(htmlPath, '<!doctype html><html><body>UPDATED</body></html>');
+      const res2 = await conn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.match(res2.contents[0].text, /UPDATED/);
+
+      // Entrypoint launch with empty {} succeeds and stays lightweight (< 1 MiB)
+      const openRes = await conn.client.callTool({ name: 'open_project_manager', arguments: {} });
+      assert.equal(openRes.isError ?? false, false);
+      assert.equal(openRes.structuredContent.summary.projectCount, 1);
+      assert.equal(openRes.structuredContent.projectFilter, null);
+      assert.ok(Buffer.byteLength(JSON.stringify(openRes), 'utf8') < 1024 * 1024);
+
+      const filteredOpen = await conn.client.callTool({
+        name: 'open_project_manager',
+        arguments: { projectFilter: 'pulse' },
+      });
+      assert.equal(filteredOpen.structuredContent.projectFilter, 'pulse');
+
+      // Full state via app_get_state
+      const stateRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
+      assert.equal(stateRes.structuredContent.projects[0].environments[0].state, 'clean');
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('list_projects defaults to includeClean=true and filters clean environments/projects when includeClean=false', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const cleanOnly = await createGitRepoWithWorktree(sb, 'alpha', 'env_clean', { withRemote: true });
+    const mixedClean = await createGitRepoWithWorktree(sb, 'beta', 'beta_clean', { withRemote: true });
+    const mixedDirtyWt = path.join(sb.worktreesDir, 'beta', 'beta_dirty');
+    await execFile('git', ['-C', mixedClean.repoPath, 'worktree', 'add', '-b', 'beta_dirty', mixedDirtyWt, 'main']);
+    await fs.writeFile(path.join(mixedDirtyWt, 'untracked.txt'), 'dirty');
+
+    await writeProjectJson(sb.projectsDir, 'p-alpha.json', {
+      id: 'p-alpha',
+      name: 'alpha',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(cleanOnly.repoPath), defaultBranch: 'main' } }] },
+      environments: { environments: [{ id: 'e-clean', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(cleanOnly.worktreePath) }] } }] },
+    });
+
+    await writeProjectJson(sb.projectsDir, 'p-beta.json', {
+      id: 'p-beta',
+      name: 'beta',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(mixedClean.repoPath), defaultBranch: 'main' } }] },
+      environments: {
+        environments: [
+          { id: 'e-b1', name: 'beta_clean', resources: { resources: [{ folderUri: pathToFileUri(mixedClean.worktreePath) }] } },
+          { id: 'e-b2', name: 'beta_dirty', resources: { resources: [{ folderUri: pathToFileUri(mixedDirtyWt) }] } },
+        ],
+      },
+    });
+
+    await fs.writeFile(path.join(sb.projectsDir, 'p-alpha.json.bak.123'), '{}');
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      const allRes = await conn.client.callTool({ name: 'list_projects', arguments: {} });
+      assert.equal(allRes.isError ?? false, false);
+      assert.equal(allRes.structuredContent.projects.length, 2);
+      assert.equal(allRes.structuredContent.cruftCount, 1);
+
+      const betaAll = allRes.structuredContent.projects.find((p) => p.id === 'p-beta');
+      assert.equal(betaAll.environments.length, 2);
+      assert.deepEqual(betaAll.environments[0], {
+        id: 'e-b1',
+        name: 'beta_clean',
+        state: 'clean',
+        worktreeCount: 1,
+      });
+
+      const filteredRes = await conn.client.callTool({
+        name: 'list_projects',
+        arguments: { includeClean: false },
+      });
+      assert.equal(filteredRes.isError ?? false, false);
+      assert.equal(filteredRes.structuredContent.projects.length, 1);
+      assert.equal(filteredRes.structuredContent.projects[0].id, 'p-beta');
+      assert.deepEqual(filteredRes.structuredContent.projects[0].environments, [
+        {
+          id: 'e-b2',
+          name: 'beta_dirty',
+          state: 'dirty',
+          worktreeCount: 1,
+        },
+      ]);
+      assert.equal(filteredRes.structuredContent.cruftCount, 1);
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('app mutation tools validate mode-specific required fields and execute safely', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'gamma', 'feat_one', { withRemote: true });
+    // Create an unmerged commit on feat_one so branch -d fails with UNMERGED_BRANCH
+    await fs.writeFile(path.join(worktreePath, 'feat.txt'), 'unmerged commit\n');
+    await execFile('git', ['-C', worktreePath, 'add', 'feat.txt']);
+    await execFile('git', ['-C', worktreePath, 'commit', '-m', 'Unmerged feature commit']);
+    await execFile('git', ['-C', worktreePath, 'push', 'origin', branch]);
+    await execFile('git', ['-C', worktreePath, 'branch', '--unset-upstream']);
+
+    const missingPath = path.join(sb.worktreesDir, 'gamma', 'ghost_wt');
+    const orphanWt = await createGitRepoWithWorktree(sb, 'delta', 'orphan_wt', { withRemote: true });
+    const backupFile = path.join(sb.projectsDir, 'p1.json.bak.99999');
+    const emptyDir = path.join(sb.worktreesDir, 'empty-uuid');
+    await fs.writeFile(backupFile, '{}');
+    await fs.mkdir(emptyDir, { recursive: true });
+
+    const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1',
+      name: 'gamma',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      environments: {
+        environments: [
+          { id: 'e-feat', name: 'feat_one', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } },
+          { id: 'e-miss', name: 'ghost_wt', resources: { resources: [{ folderUri: pathToFileUri(missingPath) }] } },
+        ],
+      },
+    });
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      // 1. Validation failures
+      const badDeleteNormal = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: { projectId: 'p1' },
+      });
+      assert.equal(badDeleteNormal.isError, true);
+
+      const badDeleteBranch = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: { forceBranchOnly: true, repoPath },
+      });
+      assert.equal(badDeleteBranch.isError, true);
+
+      const badPruneMissing = await conn.client.callTool({
+        name: 'app_prune_orphans',
+        arguments: { mode: 'missing-env', projectId: 'p1' },
+      });
+      assert.equal(badPruneMissing.isError, true);
+
+      const badPruneOrphan = await conn.client.callTool({
+        name: 'app_prune_orphans',
+        arguments: { mode: 'unreferenced-worktree' },
+      });
+      assert.equal(badPruneOrphan.isError, true);
+
+      const badCruftEmpty = await conn.client.callTool({
+        name: 'app_cleanup_cruft',
+        arguments: {},
+      });
+      assert.equal(badCruftEmpty.isError, true);
+
+      const badCruftBlankPath = await conn.client.callTool({
+        name: 'app_cleanup_cruft',
+        arguments: { backupPaths: [''] },
+      });
+      assert.equal(badCruftBlankPath.isError, true);
+
+      // 2. Valid app_delete_environment (clean worktree + deleteBranch -> UNMERGED_BRANCH) + forceBranchOnly
+      const delRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          projectId: 'p1',
+          envId: 'e-feat',
+          expectedMtimeMs: mtimeMs,
+          deleteBranch: true,
+        },
+      });
+      assert.equal(delRes.isError ?? false, false);
+      assert.equal(delRes.structuredContent.ok, true);
+      assert.equal(delRes.structuredContent.worktreeRemoved, true);
+      assert.equal(delRes.structuredContent.jsonUpdated, true);
+      assert.equal(delRes.structuredContent.branchDeleteErrors.length, 1);
+      assert.equal(delRes.structuredContent.branchDeleteErrors[0].code, 'UNMERGED_BRANCH');
+
+      const forceBranchRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath,
+          branch,
+          defaultBranch: 'main',
+        },
+      });
+      assert.equal(forceBranchRes.isError ?? false, false);
+      assert.equal(forceBranchRes.structuredContent.deleted, true);
+
+      const protectedBranchRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath,
+          branch: 'main',
+        },
+      });
+      assert.equal(protectedBranchRes.isError ?? false, false);
+      assert.equal(protectedBranchRes.structuredContent.deleted, false);
+      assert.equal(protectedBranchRes.structuredContent.errorCode, 'PROTECTED_BRANCH');
+
+      // 3. Valid app_prune_orphans (missing-env and unreferenced-worktree)
+      const pruneMissingRes = await conn.client.callTool({
+        name: 'app_prune_orphans',
+        arguments: {
+          mode: 'missing-env',
+          projectId: 'p1',
+          envId: 'e-miss',
+          expectedMtimeMs: delRes.structuredContent.newMtimeMs,
+        },
+      });
+      assert.equal(pruneMissingRes.isError ?? false, false);
+      assert.equal(pruneMissingRes.structuredContent.ok, true);
+      assert.equal(pruneMissingRes.structuredContent.removed, true);
+
+      const pruneOrphanRes = await conn.client.callTool({
+        name: 'app_prune_orphans',
+        arguments: {
+          mode: 'unreferenced-worktree',
+          worktreePath: orphanWt.worktreePath,
+        },
+      });
+      assert.equal(pruneOrphanRes.isError ?? false, false);
+      assert.equal(pruneOrphanRes.structuredContent.ok, true);
+      assert.equal(pruneOrphanRes.structuredContent.removed, true);
+
+      // 4. Valid app_cleanup_cruft
+      const cruftRes = await conn.client.callTool({
+        name: 'app_cleanup_cruft',
+        arguments: {
+          backupPaths: [backupFile],
+          emptyDirPaths: [emptyDir],
+        },
+      });
+      assert.equal(cruftRes.isError ?? false, false);
+      assert.equal(cruftRes.structuredContent.deleted.length, 2);
+      assert.equal(cruftRes.structuredContent.errors.length, 0);
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
