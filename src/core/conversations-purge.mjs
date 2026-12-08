@@ -230,7 +230,10 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
     });
   }
 
-  const conversationMap = await loadProjectConversations(antigravityDir);
+  const conversationMap = await loadProjectConversations(antigravityDir, {
+    projectId,
+    includeBrainBytes: true,
+  });
   const projectSummary = conversationMap.get(projectId);
   if (!projectSummary) {
     return buildPurgeResult({});

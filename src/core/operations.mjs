@@ -251,11 +251,42 @@ async function findDefaultBranchForRepoPath(projectsDir, repoPath, targetBranch)
  */
 export async function getFullState({ projectsDir, worktreesDir, antigravityDir }) {
   const resolvedAntigravityDir = antigravityDir || (worktreesDir ? path.dirname(worktreesDir) : null);
-  const [rawProjects, referencedWorktreePaths, conversationMap] = await Promise.all([
+  const [rawProjects, referencedWorktreePaths] = await Promise.all([
     listUserProjects(projectsDir),
     listAllReferencedWorktreePaths(projectsDir),
-    loadProjectConversations(resolvedAntigravityDir),
   ]);
+  const userProjectIds = new Set(rawProjects.map((p) => p.id));
+  const [conversationMap, inspectedProjects] = await Promise.all([
+    loadProjectConversations(resolvedAntigravityDir, {
+      projectIds: userProjectIds,
+      includeBrainBytes: false,
+    }),
+    Promise.all(
+      rawProjects.map(async (project) => {
+        const projectRepos = collectGitReposFromProject(project);
+        const environments = await Promise.all(
+          project.environments.map(async (env) => {
+            const worktrees = await inspectEnvironmentMembers(
+              env.folderUris,
+              worktreesDir,
+              projectRepos,
+              referencedWorktreePaths,
+            );
+            const { state, requiresForce } = aggregateEnvironmentState(worktrees);
+            return {
+              id: env.id,
+              name: env.name,
+              state,
+              requiresForce,
+              worktrees,
+            };
+          }),
+        );
+        return { project, environments };
+      }),
+    ),
+  ]);
+
   const projects = [];
 
   let environmentCount = 0;
@@ -265,31 +296,12 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
   let archivedConversationCount = 0;
   let archivedConversationBytes = 0;
 
-  for (const project of rawProjects) {
-    const projectRepos = collectGitReposFromProject(project);
-    const environments = [];
-
-    for (const env of project.environments) {
-      const worktrees = await inspectEnvironmentMembers(
-        env.folderUris,
-        worktreesDir,
-        projectRepos,
-        referencedWorktreePaths,
-      );
-      const { state, requiresForce } = aggregateEnvironmentState(worktrees);
-
+  for (const { project, environments } of inspectedProjects) {
+    for (const env of environments) {
       environmentCount += 1;
-      if (state === 'dirty') dirtyCount += 1;
-      else if (state === 'unpushed') unpushedCount += 1;
-      else if (state === 'missing' || state === 'partial-missing') missingCount += 1;
-
-      environments.push({
-        id: env.id,
-        name: env.name,
-        state,
-        requiresForce,
-        worktrees,
-      });
+      if (env.state === 'dirty') dirtyCount += 1;
+      else if (env.state === 'unpushed') unpushedCount += 1;
+      else if (env.state === 'missing' || env.state === 'partial-missing') missingCount += 1;
     }
 
     const conversations = buildProjectConversationPayload(conversationMap.get(project.id));
