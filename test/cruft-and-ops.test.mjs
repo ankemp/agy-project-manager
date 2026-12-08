@@ -330,3 +330,70 @@ test('deleteEnvironment rejects stale mtimeMs with MTIME_CONFLICT before touchin
     await sb.cleanup();
   }
 });
+
+test('active empty env dir is excluded from cruft.emptyDirs; non-numeric .bak is detected; .pnpm-store subdirs are rejected by cleanupCruft', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const activeEmpty = path.join(sb.worktreesDir, 'repoA', 'active_empty');
+    await fs.mkdir(activeEmpty, { recursive: true });
+    await writeProjectJson(sb.projectsDir, 'p_empty.json', {
+      id: 'p_empty', name: 'empty-proj',
+      environments: { environments: [{ id: 'e1', name: 'active_empty', resources: { resources: [{ folderUri: pathToFileUri(activeEmpty) }] } }] }
+    });
+    await fs.writeFile(path.join(sb.projectsDir, 'p_empty.json.bak.manual'), '{}');
+    const pnpmSub = path.join(sb.worktreesDir, '.pnpm-store', 'empty-sub');
+    await fs.mkdir(pnpmSub, { recursive: true });
+
+    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    assert.equal(state.cruft.emptyDirs.some(d => d.path === activeEmpty), false);
+    assert.equal(state.cruft.backupFiles.some(b => b.name === 'p_empty.json.bak.manual'), true);
+
+    const res = await cleanupCruft({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { emptyDirPaths: [pnpmSub] });
+    assert.equal(res.deleted.length, 0);
+    assert.equal(res.errors.length, 1);
+    await fs.access(pnpmSub);
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('out-of-containment dirty repo unlinks with force: false; pruneUnreferencedWorktree refuses active worktree; forceDeleteBranch enforces project defaultBranch; summary.missingCount includes partial-missing', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'active_wt', { withRemote: true });
+    await fs.writeFile(path.join(repoPath, 'dirty.txt'), 'dirty');
+    const missingUri = pathToFileUri(path.join(sb.worktreesDir, 'other', 'gone'));
+    const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1', name: 'pulse',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'develop' } }] },
+      environments: {
+        environments: [
+          { id: 'e_out_dirty', name: 'out_dirty', resources: { resources: [{ folderUri: pathToFileUri(repoPath) }] } },
+          { id: 'e_partial', name: 'partial', resources: { resources: [{ folderUri: missingUri }, { folderUri: pathToFileUri(worktreePath) }] } }
+        ]
+      }
+    });
+
+    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    assert.equal(state.summary.missingCount, 1);
+
+    // pruneUnreferencedWorktree must refuse active_wt
+    const refused = await pruneOrphans({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { mode: 'unreferenced-worktree', worktreePath, force: true });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.removed, false);
+    await fs.access(worktreePath);
+
+    // out-of-containment dirty repo must unlink with force: false without touching disk
+    const outRes = await deleteEnvironment({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { projectId: 'p1', envId: 'e_out_dirty', expectedMtimeMs: mtimeMs, force: false });
+    assert.equal(outRes.ok, true);
+    assert.equal(outRes.envRemoved, true);
+    await fs.access(repoPath);
+
+    // forceDeleteBranch must still protect project's defaultBranch ('develop') even if caller passes 'other'
+    const protRes = await forceDeleteBranch({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { repoPath, branch: 'develop', defaultBranch: 'other' });
+    assert.equal(protRes.deleted, false);
+    assert.equal(protRes.errorCode, 'PROTECTED_BRANCH');
+  } finally {
+    await sb.cleanup();
+  }
+});

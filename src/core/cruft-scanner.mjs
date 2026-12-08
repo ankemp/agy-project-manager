@@ -3,7 +3,7 @@ import path from 'node:path';
 import { inspectWorktree } from './git-worktree.mjs';
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
-export const BACKUP_FILE_RE = /\.json\.bak\.\d+$/;
+export const BACKUP_FILE_RE = /\.json\.bak\.[^/\\]+$/;
 
 async function safeReaddir(dirPath) {
   try {
@@ -106,20 +106,20 @@ export async function scanCruft({
       }
 
       const envPath = path.join(topPath, child.name);
-      const envChildren = await safeReaddir(envPath);
-      const envNonDs = envChildren.filter((c) => c.name !== '.DS_Store');
-
-      if (envNonDs.length === 0) {
-        emptyDirs.push({ name: `${entry.name}/${child.name}`, path: envPath });
-        continue;
-      }
-
       const [envRealPath, envResolvedPath] = await Promise.all([
         tryRealpath(envPath),
         Promise.resolve(path.resolve(envPath)),
       ]);
 
       if (referenced.has(envRealPath) || referenced.has(envResolvedPath)) {
+        continue;
+      }
+
+      const envChildren = await safeReaddir(envPath);
+      const envNonDs = envChildren.filter((c) => c.name !== '.DS_Store');
+
+      if (envNonDs.length === 0) {
+        emptyDirs.push({ name: `${entry.name}/${child.name}`, path: envPath });
         continue;
       }
 

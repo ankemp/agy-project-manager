@@ -6,6 +6,7 @@ import {
 } from './paths.mjs';
 import {
   listUserProjects,
+  listAllReferencedWorktreePaths,
   readProjectFile,
   atomicUpdateProjectEnvironments,
 } from './projects-store.mjs';
@@ -59,11 +60,15 @@ function buildInvalidUriStatus(folderUri) {
 }
 
 function memberRequiresForce(wt) {
+  if (!wt.inContainment) {
+    return false;
+  }
   return Boolean(
     wt.state === 'dirty' ||
       wt.state === 'unpushed' ||
-      (wt.state === 'non-git' && wt.inContainment) ||
-      (wt.exists && wt.inContainment && !wt.parentRepoPath),
+      wt.state === 'non-git' ||
+      wt.state === 'error' ||
+      (wt.exists && !wt.parentRepoPath),
   );
 }
 
@@ -208,8 +213,10 @@ async function findDefaultBranchForRepoPath(projectsDir, repoPath, targetBranch)
  * @param {{ projectsDir: string, worktreesDir: string }} config
  */
 export async function getFullState({ projectsDir, worktreesDir }) {
-  const rawProjects = await listUserProjects(projectsDir);
-  const referencedWorktreePaths = new Set();
+  const [rawProjects, referencedWorktreePaths] = await Promise.all([
+    listUserProjects(projectsDir),
+    listAllReferencedWorktreePaths(projectsDir),
+  ]);
   const projects = [];
 
   let environmentCount = 0;
@@ -233,7 +240,7 @@ export async function getFullState({ projectsDir, worktreesDir }) {
       environmentCount += 1;
       if (state === 'dirty') dirtyCount += 1;
       else if (state === 'unpushed') unpushedCount += 1;
-      else if (state === 'missing') missingCount += 1;
+      else if (state === 'missing' || state === 'partial-missing') missingCount += 1;
 
       environments.push({
         id: env.id,
@@ -321,7 +328,7 @@ export async function deleteEnvironment(config, params) {
     };
   }
 
-  if (Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
+  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
     return {
       ok: false,
       envRemoved: false,
@@ -413,10 +420,19 @@ export async function deleteEnvironment(config, params) {
     }
 
     if (wt.state === 'non-git' || !wt.parentRepoPath) {
-      await fs.rm(containedPath, { recursive: true, force: true });
-      succeededUris.add(wt.folderUri);
-      worktreeRemoved = true;
-      results.push({ folderUri: wt.folderUri, path: wt.path, succeeded: true });
+      try {
+        await fs.rm(containedPath, { recursive: true, force: true });
+        succeededUris.add(wt.folderUri);
+        worktreeRemoved = true;
+        results.push({ folderUri: wt.folderUri, path: wt.path, succeeded: true });
+      } catch (err) {
+        results.push({
+          folderUri: wt.folderUri,
+          path: wt.path,
+          succeeded: false,
+          error: err?.message || String(err),
+        });
+      }
       continue;
     }
 
@@ -516,12 +532,23 @@ export async function deleteEnvironment(config, params) {
  */
 export async function forceDeleteBranch(config, params) {
   const { repoPath, branch, defaultBranch } = params;
-  const resolvedDefaultBranch =
-    defaultBranch ?? (await findDefaultBranchForRepoPath(config?.projectsDir, repoPath, branch));
+  const projectDefaultBranch = await findDefaultBranchForRepoPath(
+    config?.projectsDir,
+    repoPath,
+    branch,
+  );
+
+  if (branch && projectDefaultBranch && branch === projectDefaultBranch) {
+    return {
+      deleted: false,
+      errorCode: 'PROTECTED_BRANCH',
+      message: `Cannot delete protected branch "${branch}"`,
+    };
+  }
 
   return deleteLocalBranch(repoPath, branch, {
     force: true,
-    defaultBranch: resolvedDefaultBranch,
+    defaultBranch: defaultBranch ?? projectDefaultBranch,
   });
 }
 
@@ -554,7 +581,7 @@ async function pruneMissingEnv(config, params) {
     };
   }
 
-  if (Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
+  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
     return {
       ok: false,
       removed: false,
@@ -639,6 +666,16 @@ async function pruneUnreferencedWorktree(config, params) {
     };
   }
 
+  const allRefs = await listAllReferencedWorktreePaths(projectsDir);
+  if (allRefs.has(containedPath) || allRefs.has(path.resolve(worktreePath))) {
+    return {
+      ok: false,
+      removed: false,
+      branchDeleteErrors: [],
+      error: 'Worktree is referenced by an active environment',
+    };
+  }
+
   const projects = await listUserProjects(projectsDir);
   const allProjectRepos = collectAllGitRepos(projects);
   const status = await inspectWorktree(containedPath, {
@@ -715,8 +752,18 @@ async function pruneUnreferencedWorktree(config, params) {
   }
 
   // Fallback to contained rm -rf only when parent repo is missing or directory is non-git (force already verified).
-  const verifiedPath = assertSafeContainedPath(containedPath, worktreesDir);
-  await fs.rm(verifiedPath, { recursive: true, force: true });
+  try {
+    const verifiedPath = assertSafeContainedPath(containedPath, worktreesDir);
+    await fs.rm(verifiedPath, { recursive: true, force: true });
+  } catch (err) {
+    return {
+      ok: false,
+      removed: false,
+      branchDeleteErrors: [],
+      status,
+      error: err?.message || String(err),
+    };
+  }
 
   return {
     ok: true,
@@ -778,12 +825,14 @@ export async function cleanupCruft(config, params = {}) {
     }
   }
 
+  const worktreesRootRealpath = await resolveRealOrResolved(worktreesDir);
   for (const emptyDirPath of emptyDirPaths) {
     try {
       const safePath = assertSafeContainedPath(emptyDirPath, worktreesDir);
-      const baseName = path.basename(safePath);
-      if (IGNORED_WORKTREE_ENTRIES.has(baseName)) {
-        throw new Error(`Refusing to delete protected entry: ${baseName}`);
+      const relSegments = path.relative(worktreesRootRealpath, safePath).split(path.sep);
+      const protectedSegment = relSegments.find((seg) => IGNORED_WORKTREE_ENTRIES.has(seg));
+      if (protectedSegment) {
+        throw new Error(`Refusing to delete protected entry: ${protectedSegment}`);
       }
       const stat = await fs.lstat(safePath);
       if (!stat.isDirectory()) {
