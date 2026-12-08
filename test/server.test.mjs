@@ -6,7 +6,13 @@ import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson } from './helpers.mjs';
+import {
+  createTestSandbox,
+  createGitRepoWithWorktree,
+  writeProjectJson,
+  createConversationDb,
+  writeAnnotationPbtxt,
+} from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
 import { createMcpServer, APP_RESOURCE_URI, APP_MIME_TYPE } from '../src/server/server.mjs';
 
@@ -59,7 +65,13 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
       assert.equal(byName.list_projects._meta?.ui?.visibility, undefined);
 
       // All destructive/state tools strictly app-only
-      for (const name of ['app_get_state', 'app_delete_environment', 'app_prune_orphans', 'app_cleanup_cruft']) {
+      for (const name of [
+        'app_get_state',
+        'app_delete_environment',
+        'app_prune_orphans',
+        'app_cleanup_cruft',
+        'app_purge_archived_conversations',
+      ]) {
         assert.deepEqual(byName[name]._meta?.ui?.visibility, ['app'], `${name} must be app-only`);
       }
 
@@ -331,6 +343,91 @@ test('app mutation tools validate mode-specific required fields and execute safe
       assert.equal(cruftRes.isError ?? false, false);
       assert.equal(cruftRes.structuredContent.deleted.length, 2);
       assert.equal(cruftRes.structuredContent.errors.length, 0);
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('app_purge_archived_conversations supports dryRun preview and contained disk purge', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'epsilon', 'env1');
+    await writeProjectJson(sb.projectsDir, 'p-eps.json', {
+      id: 'p-eps',
+      name: 'epsilon',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+    });
+
+    const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
+    createConversationDb(sb.rootDir, [
+      {
+        conversation_id: 'c-old-1',
+        project_id: 'p-eps',
+        parent_conversation_id: '',
+        title: 'Old archived chat',
+        last_modified_time: '2026-01-01 00:00:00+00:00',
+        last_user_input_time: '2026-01-01 00:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+    await writeAnnotationPbtxt(
+      sb.rootDir,
+      'c-old-1',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+    await fs.mkdir(path.join(sb.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-old-1.pb'), Buffer.alloc(1024));
+    await fs.mkdir(path.join(sb.rootDir, 'brain', 'c-old-1'), { recursive: true });
+    await fs.writeFile(path.join(sb.rootDir, 'brain', 'c-old-1', 'notes.md'), Buffer.alloc(512));
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      antigravityDir: sb.rootDir,
+      appHtmlPath: htmlPath,
+      env: {},
+    });
+
+    try {
+      const dryRes = await conn.client.callTool({
+        name: 'app_purge_archived_conversations',
+        arguments: {
+          projectId: 'p-eps',
+          amount: 30,
+          unit: 'days',
+          dryRun: true,
+        },
+      });
+      assert.equal(dryRes.isError ?? false, false);
+      assert.equal(dryRes.structuredContent.ok, true);
+      assert.equal(dryRes.structuredContent.dryRun, true);
+      assert.equal(dryRes.structuredContent.matchedCount, 1);
+      assert.equal(dryRes.structuredContent.deletedCount, 0);
+      assert.ok(dryRes.structuredContent.matchedBytes > 0);
+
+      const purgeRes = await conn.client.callTool({
+        name: 'app_purge_archived_conversations',
+        arguments: {
+          projectId: 'p-eps',
+          amount: 30,
+          unit: 'days',
+          dryRun: false,
+        },
+      });
+      assert.equal(purgeRes.isError ?? false, false);
+      assert.equal(purgeRes.structuredContent.ok, true);
+      assert.equal(purgeRes.structuredContent.dryRun, false);
+      assert.equal(purgeRes.structuredContent.deletedCount, 1);
+      assert.ok(purgeRes.structuredContent.freedBytes > 0);
+      assert.equal(purgeRes.structuredContent.method, 'disk');
     } finally {
       await conn.close();
     }

@@ -10,6 +10,7 @@ import {
   forceDeleteBranch,
   pruneOrphans,
   cleanupCruft,
+  purgeArchivedConversations,
 } from '../core/operations.mjs';
 
 export const APP_RESOURCE_URI = 'ui://project-manager/app.html';
@@ -173,11 +174,44 @@ async function handleCleanupCruftTool(config, args) {
   return toolResult(text, res);
 }
 
+async function handlePurgeArchivedConversationsTool(config, args) {
+  const res = await purgeArchivedConversations(config, {
+    projectId: args.projectId,
+    amount: args.amount,
+    unit: args.unit,
+    dryRun: args.dryRun ?? false,
+    env: config.env,
+  });
+
+  let text;
+  if (!res.ok) {
+    text =
+      res.errors?.[0]?.message ||
+      `Failed to purge archived conversations for ${args.projectId}.`;
+  } else if (res.dryRun) {
+    text = `Preview: ${res.matchedCount} archived conversation(s) matched (${res.matchedBytes} bytes).`;
+  } else {
+    text = `Purged ${res.deletedCount} archived conversation(s) (${res.freedBytes} bytes via ${res.method}).`;
+  }
+
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: res,
+    isError: !res.ok,
+  };
+}
+
 /**
  * Create and configure the AGY Project Manager MCP server with read-only agent tools,
  * app-only mutation/state tools, and the single-file MCP App UI resource.
  *
- * @param {{ projectsDir?: string, worktreesDir?: string, appHtmlPath?: string }} [options]
+ * @param {{
+ *   projectsDir?: string,
+ *   worktreesDir?: string,
+ *   antigravityDir?: string,
+ *   appHtmlPath?: string,
+ *   env?: Record<string, string | undefined>
+ * }} [options]
  * @returns {McpServer}
  */
 export function createMcpServer(options = {}) {
@@ -185,6 +219,10 @@ export function createMcpServer(options = {}) {
   const config = {
     projectsDir: options.projectsDir || defaults.projectsDir,
     worktreesDir: options.worktreesDir || defaults.worktreesDir,
+    antigravityDir:
+      options.antigravityDir ||
+      (options.worktreesDir ? path.dirname(options.worktreesDir) : defaults.antigravityDir),
+    env: options.env ?? process.env,
   };
 
   const server = new McpServer({
@@ -351,6 +389,23 @@ export function createMcpServer(options = {}) {
       _meta: APP_ONLY_META,
     },
     (args) => handleCleanupCruftTool(config, args),
+  );
+
+  server.registerTool(
+    'app_purge_archived_conversations',
+    {
+      title: 'Purge Archived Conversations',
+      description: 'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        amount: z.number().int().min(1).max(3650),
+        unit: z.enum(['days', 'weeks', 'months']),
+        dryRun: z.boolean().optional().default(false),
+      },
+      annotations: { destructiveHint: true },
+      _meta: APP_ONLY_META,
+    },
+    (args) => handlePurgeArchivedConversationsTool(config, args),
   );
 
   return server;
