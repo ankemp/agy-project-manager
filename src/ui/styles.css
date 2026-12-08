@@ -926,6 +926,69 @@ input {
   flex-wrap: wrap;
 }
 
+.purge-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.purge-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.purge-form-label {
+  font-size: 12px;
+  color: var(--color-text-secondary, var(--pm-text-secondary));
+}
+
+.purge-amount-input,
+.purge-unit-select {
+  font-family: inherit;
+  font-size: 12.5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-primary, var(--pm-border-primary));
+  background: var(--color-background-secondary, var(--pm-bg-secondary));
+  color: var(--color-text-primary, var(--pm-text-primary));
+}
+
+.purge-amount-input {
+  width: 84px;
+  font-variant-numeric: tabular-nums;
+}
+
+.purge-unit-select {
+  cursor: pointer;
+}
+
+.purge-preview {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-secondary, var(--pm-border-secondary));
+  background: var(--color-background-secondary, var(--pm-bg-secondary));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.purge-preview-count {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--color-text-primary, var(--pm-text-primary));
+  font-variant-numeric: tabular-nums;
+}
+
+.purge-preview-warning {
+  font-size: 11.5px;
+  color: var(--color-text-warning, var(--pm-text-warning));
+}
+
 @media (max-width: 420px) {
   .app-header {
     padding: 8px 10px;

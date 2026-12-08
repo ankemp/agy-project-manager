@@ -516,6 +516,88 @@ async function handleCleanupCruft(backupPaths, emptyDirPaths) {
   }
 }
 
+const PURGE_PRESETS = [
+  { label: '7 days', amount: 7, unit: 'days' },
+  { label: '30 days', amount: 30, unit: 'days' },
+  { label: '90 days', amount: 90, unit: 'days' },
+  { label: '6 months', amount: 6, unit: 'months' },
+];
+
+function parsePurgeAmount(rawValue) {
+  if (typeof rawValue === 'number') {
+    return Number.isInteger(rawValue) && rawValue >= 1 && rawValue <= 3650 ? rawValue : null;
+  }
+  const trimmed = String(rawValue ?? '').trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isInteger(num) && num >= 1 && num <= 3650 ? num : null;
+}
+
+function purgeUnitLabel(amount, unit) {
+  return amount === 1 ? unit.slice(0, -1) : unit;
+}
+
+async function submitPurgeArchived(project, amount, unit) {
+  if (!project?.id) return;
+  const parsedAmount = parsePurgeAmount(amount);
+  if (parsedAmount === null || !['days', 'weeks', 'months'].includes(unit)) {
+    return;
+  }
+
+  const key = `purge:${project.id}`;
+  state.busyKey = key;
+  state.error = null;
+  render();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'app_purge_archived_conversations',
+      arguments: {
+        projectId: project.id,
+        amount: parsedAmount,
+        unit,
+        dryRun: false,
+      },
+    });
+    const sc = res?.structuredContent || {};
+    const errorMsgs = Array.isArray(sc.errors)
+      ? sc.errors.map((e) => e?.message).filter(Boolean)
+      : [];
+
+    state.modal = null;
+    state.lastFocusEl = null;
+
+    if (res?.isError || !sc.ok || errorMsgs.length > 0) {
+      const deletedCount = sc.deletedCount ?? 0;
+      const freedBytes = sc.freedBytes ?? 0;
+      state.error =
+        errorMsgs.length > 0
+          ? deletedCount > 0
+            ? `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed), with ${errorMsgs.length} error(s): ${errorMsgs.join('; ')}`
+            : `Failed to purge archived conversations: ${errorMsgs.join('; ')}`
+          : sc.error || res?.content?.[0]?.text || 'Failed to purge archived conversations';
+      await fetchState({ silent: true, preserveError: true });
+      return;
+    }
+
+    const deletedCount = sc.deletedCount ?? 0;
+    const freedBytes = sc.freedBytes ?? 0;
+    showToast(
+      `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed).`,
+      'success',
+    );
+    await fetchState({ silent: true });
+  } catch (err) {
+    state.modal = null;
+    state.lastFocusEl = null;
+    state.error = err?.message || 'Failed to purge archived conversations';
+    await fetchState({ silent: true, preserveError: true });
+  } finally {
+    state.busyKey = null;
+    render();
+  }
+}
+
 function worktreeMetricsSummary(wt) {
   const parts = [];
   if (wt.modifiedCount > 0) parts.push(`${wt.modifiedCount} modified`);
@@ -1371,6 +1453,166 @@ function renderContent() {
   dom.contentRegion.replaceChildren(...nodes);
 }
 
+function renderPurgeArchivedModal(modal) {
+  const project = modal.project;
+  const archivedConversations = project?.conversations?.archivedConversations || [];
+  if (!['days', 'weeks', 'months'].includes(modal.unit)) {
+    modal.unit = 'days';
+  }
+  modal.amount = parsePurgeAmount(modal.amount);
+
+  const busy = state.busyKey === `purge:${project.id}`;
+
+  const previewSummaryEl = el('div', { className: 'purge-preview-count' });
+  const previewWarningEl = el('div', { className: 'purge-preview-warning hidden' });
+  const submitBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger btn-sm',
+    onClick: () => submitPurgeArchived(project, modal.amount, modal.unit),
+  });
+
+  const amountInput = el('input', {
+    id: 'purge-amount-input',
+    type: 'number',
+    className: 'purge-amount-input',
+    min: '1',
+    max: '3650',
+    step: '1',
+    inputmode: 'numeric',
+    'aria-label': 'Age threshold amount',
+    disabled: busy,
+    onInput: (e) => {
+      modal.amount = parsePurgeAmount(e.target.value);
+      syncPurgeUi();
+    },
+  });
+  amountInput.value = modal.amount === null ? '' : String(modal.amount);
+
+  const unitSelect = el(
+    'select',
+    {
+      id: 'purge-unit-select',
+      className: 'purge-unit-select',
+      'aria-label': 'Age threshold unit',
+      disabled: busy,
+      onChange: (e) => {
+        modal.unit = e.target.value;
+        syncPurgeUi();
+      },
+    },
+    [
+      el('option', { value: 'days', textContent: 'days' }),
+      el('option', { value: 'weeks', textContent: 'weeks' }),
+      el('option', { value: 'months', textContent: 'months' }),
+    ],
+  );
+  unitSelect.value = modal.unit;
+
+  const presetButtons = PURGE_PRESETS.map((preset) => {
+    const btn = el('button', {
+      type: 'button',
+      className: 'filter-chip',
+      disabled: busy,
+      textContent: preset.label,
+      onClick: () => {
+        modal.amount = preset.amount;
+        modal.unit = preset.unit;
+        amountInput.value = String(preset.amount);
+        unitSelect.value = preset.unit;
+        syncPurgeUi();
+      },
+    });
+    return { preset, btn };
+  });
+
+  function syncPurgeUi() {
+    for (const { preset, btn } of presetButtons) {
+      const isSelected = modal.amount === preset.amount && modal.unit === preset.unit;
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+
+    const preview = countArchivedOlderThan(archivedConversations, modal.amount, modal.unit);
+
+    if (modal.amount === null) {
+      previewSummaryEl.textContent =
+        'Enter a whole number between 1 and 3650 to preview matching archived conversations.';
+      previewWarningEl.classList.add('hidden');
+      previewWarningEl.textContent = '';
+    } else {
+      const convWord = preview.count === 1 ? 'conversation' : 'conversations';
+      const cutoffText = `${modal.amount} ${purgeUnitLabel(modal.amount, modal.unit)}`;
+      if (preview.count === 0) {
+        previewSummaryEl.textContent = `0 archived conversations older than ${cutoffText} match.`;
+      } else {
+        previewSummaryEl.textContent = `${preview.count} archived ${convWord} older than ${cutoffText} (~${formatBytes(preview.bytes)} to recover)`;
+      }
+      if (preview.skippedRunning > 0) {
+        const skipWord = preview.skippedRunning === 1 ? 'conversation' : 'conversations';
+        previewWarningEl.textContent = `${preview.skippedRunning} running archived ${skipWord} will be skipped.`;
+        previewWarningEl.classList.remove('hidden');
+      } else {
+        previewWarningEl.classList.add('hidden');
+        previewWarningEl.textContent = '';
+      }
+    }
+
+    const submitWord = preview.count === 1 ? 'conversation' : 'conversations';
+    submitBtn.textContent = busy ? 'Purging...' : `Purge ${preview.count} ${submitWord}`;
+    submitBtn.disabled = busy || modal.amount === null || preview.count === 0;
+  }
+
+  syncPurgeUi();
+
+  dom.modalPanel.replaceChildren(
+    el('div', { className: 'modal-header' }, [
+      el('h2', {
+        id: 'modal-title',
+        className: 'modal-title',
+        textContent: `Purge archived conversations — ${project.name}`,
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs',
+        disabled: busy,
+        'aria-label': 'Close dialog',
+        textContent: 'Esc',
+        onClick: closeActiveOverlay,
+      }),
+    ]),
+    el('div', { className: 'purge-presets', role: 'group', 'aria-label': 'Age presets' }, [
+      ...presetButtons.map((entry) => entry.btn),
+    ]),
+    el('div', { className: 'purge-form-row' }, [
+      el('label', {
+        className: 'purge-form-label',
+        for: 'purge-amount-input',
+        textContent: 'Older than',
+      }),
+      amountInput,
+      unitSelect,
+    ]),
+    el('div', { className: 'purge-preview', 'aria-live': 'polite' }, [
+      previewSummaryEl,
+      previewWarningEl,
+      el('div', {
+        className: 'hint-text',
+        textContent: 'Active conversations are never affected. Deletion is permanent.',
+      }),
+    ]),
+    el('div', { className: 'modal-footer' }, [
+      el('button', {
+        id: 'modal-cancel-btn',
+        type: 'button',
+        className: 'btn btn-secondary btn-sm',
+        disabled: busy,
+        textContent: 'Cancel',
+        onClick: closeActiveOverlay,
+      }),
+      submitBtn,
+    ]),
+  );
+}
+
 function renderModal() {
   const modal = state.modal;
   if (!modal) {
@@ -1380,6 +1622,11 @@ function renderModal() {
   }
 
   dom.confirmModal.classList.remove('hidden');
+
+  if (modal.kind === 'purge-archived') {
+    renderPurgeArchivedModal(modal);
+    return;
+  }
 
   const isEnv = modal.kind === 'env';
   const worktrees = isEnv ? modal.worktrees : [modal.worktree];
