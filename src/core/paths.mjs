@@ -6,13 +6,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 /**
  * Resolve default AGY configuration directories, allowing env overrides.
  * @param {Record<string, string | undefined>} [env]
- * @returns {{ projectsDir: string, worktreesDir: string }}
+ * @returns {{ projectsDir: string, worktreesDir: string, antigravityDir: string }}
  */
 export function getDefaultConfigPaths(env = process.env) {
   const home = os.homedir();
   return {
     projectsDir: env.AGY_PROJECTS_DIR || path.join(home, '.gemini', 'config', 'projects'),
     worktreesDir: env.AGY_WORKTREES_DIR || path.join(home, '.gemini', 'antigravity', 'worktrees'),
+    antigravityDir: env.AGY_ANTIGRAVITY_DIR || path.join(home, '.gemini', 'antigravity'),
   };
 }
 
