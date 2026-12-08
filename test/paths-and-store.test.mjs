@@ -4,7 +4,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createTestSandbox, writeProjectJson } from './helpers.mjs';
 import { fileUriToPath, pathToFileUri, isPathContained, assertSafeContainedPath } from '../src/core/paths.mjs';
-import { listUserProjects, atomicUpdateProjectEnvironments } from '../src/core/projects-store.mjs';
+import {
+  listUserProjects,
+  listAllReferencedWorktreePaths,
+  atomicUpdateProjectEnvironments,
+} from '../src/core/projects-store.mjs';
 
 test('assertSafeContainedPath allows nested path and rejects traversal, root itself, and symlink escape', async () => {
   const sb = await createTestSandbox();
@@ -93,6 +97,35 @@ test('atomicUpdateProjectEnvironments preserves unmanaged fields, updates update
       () => atomicUpdateProjectEnvironments(filePath, mtimeMs - 5000, () => []),
       { code: 'MTIME_CONFLICT' }
     );
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('listUserProjects skips corrupt JSON and dangling symlinks; listAllReferencedWorktreePaths includes internal projects; NaN mtimeMs throws MTIME_CONFLICT', async () => {
+  const sb = await createTestSandbox();
+  try {
+    await fs.writeFile(path.join(sb.projectsDir, 'corrupt.json'), '{bad');
+    await fs.symlink(path.join(sb.projectsDir, 'does-not-exist.json'), path.join(sb.projectsDir, 'dangling.json'));
+    const sidecarWt = path.join(sb.worktreesDir, 'sidecar-repo', 'env_sc');
+    await fs.mkdir(sidecarWt, { recursive: true });
+    await writeProjectJson(sb.projectsDir, 'sidecar.json', {
+      id: 'sc1', name: 'Sidecar', sidecar: { sidecarId: 'agy-todo/panel' },
+      environments: { environments: [{ id: 'e_sc', name: 'env_sc', resources: { resources: [{ folderUri: pathToFileUri(sidecarWt) }] } }] }
+    });
+    const { filePath } = await writeProjectJson(sb.projectsDir, 'good.json', {
+      id: 'g1', name: 'good', environments: { environments: [] }
+    });
+
+    const projects = await listUserProjects(sb.projectsDir);
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0].id, 'g1');
+
+    const refs = await listAllReferencedWorktreePaths(sb.projectsDir);
+    assert.equal(refs.has(await fs.realpath(sidecarWt)), true);
+
+    await assert.rejects(() => atomicUpdateProjectEnvironments(filePath, NaN, (e) => e), { code: 'MTIME_CONFLICT' });
+    await assert.rejects(() => atomicUpdateProjectEnvironments(filePath, undefined, (e) => e), { code: 'MTIME_CONFLICT' });
   } finally {
     await sb.cleanup();
   }

@@ -73,12 +73,7 @@ function parseEnvironments(data) {
     });
 }
 
-/**
- * List user projects from projectsDir, excluding internal/sidecar/backup files.
- * @param {string} projectsDir
- * @returns {Promise<Array<Record<string, unknown>>>}
- */
-export async function listUserProjects(projectsDir) {
+async function readProjectEntries(projectsDir, { excludeInternal = false } = {}) {
   let entries;
   try {
     entries = await fs.readdir(projectsDir, { withFileTypes: true });
@@ -89,26 +84,51 @@ export async function listUserProjects(projectsDir) {
     throw err;
   }
 
-  const projects = [];
+  const results = [];
   for (const entry of entries) {
-    if (!(entry.isFile() || entry.isSymbolicLink())) {
+    if (!(entry.isFile() || entry.isSymbolicLink()) || !entry.name.endsWith('.json')) {
       continue;
     }
-    if (!entry.name.endsWith('.json') || EXCLUDED_PROJECT_FILES.has(entry.name)) {
+    if (excludeInternal && EXCLUDED_PROJECT_FILES.has(entry.name)) {
       continue;
     }
 
     const filePath = path.join(projectsDir, entry.name);
-    const { data, mtimeMs } = await readProjectFile(filePath);
-    if (!data || typeof data !== 'object' || Boolean(data.sidecar)) {
+    let parsed;
+    try {
+      parsed = await readProjectFile(filePath);
+    } catch {
       continue;
     }
 
-    const fallbackId = path.basename(entry.name, '.json');
+    const { data, mtimeMs } = parsed;
+    if (!data || typeof data !== 'object') {
+      continue;
+    }
+    if (excludeInternal && Boolean(data.sidecar)) {
+      continue;
+    }
+
+    results.push({ name: entry.name, filePath, data, mtimeMs });
+  }
+
+  return results;
+}
+
+/**
+ * List user projects from projectsDir, excluding internal/sidecar/backup files.
+ * Skips unreadable/corrupt JSON files and dangling symlinks.
+ * @param {string} projectsDir
+ * @returns {Promise<Array<Record<string, unknown>>>}
+ */
+export async function listUserProjects(projectsDir) {
+  const entries = await readProjectEntries(projectsDir, { excludeInternal: true });
+  const projects = entries.map(({ name: entryName, filePath, data, mtimeMs }) => {
+    const fallbackId = path.basename(entryName, '.json');
     const id = String(data.id ?? fallbackId);
     const name = String(data.name ?? id);
 
-    projects.push({
+    return {
       id,
       name,
       filePath,
@@ -116,11 +136,39 @@ export async function listUserProjects(projectsDir) {
       projectResources: parseProjectResources(data),
       environments: parseEnvironments(data),
       raw: data,
-    });
-  }
+    };
+  });
 
   projects.sort((a, b) => a.name.localeCompare(b.name));
   return projects;
+}
+
+/**
+ * Collect all worktree filesystem paths referenced by ANY *.json project file
+ * (including internal sidecar, default-cli-project.json, and outside-of-project.json).
+ * @param {string} projectsDir
+ * @returns {Promise<Set<string>>}
+ */
+export async function listAllReferencedWorktreePaths(projectsDir) {
+  const entries = await readProjectEntries(projectsDir, { excludeInternal: false });
+  const referenced = new Set();
+
+  for (const { data } of entries) {
+    for (const env of parseEnvironments(data)) {
+      for (const uri of env.folderUris) {
+        const fsPath = fileUriToPath(uri);
+        if (!fsPath) continue;
+        referenced.add(path.resolve(fsPath));
+        try {
+          referenced.add(await fs.realpath(fsPath));
+        } catch {
+          // Path may not exist on disk yet/anymore; resolved path is already recorded.
+        }
+      }
+    }
+  }
+
+  return referenced;
 }
 
 /**
@@ -133,7 +181,7 @@ export async function listUserProjects(projectsDir) {
  */
 export async function atomicUpdateProjectEnvironments(filePath, expectedMtimeMs, mutateEnvs) {
   const stat = await fs.stat(filePath);
-  if (Math.abs(stat.mtimeMs - expectedMtimeMs) > 1) {
+  if (!Number.isFinite(expectedMtimeMs) || Math.abs(stat.mtimeMs - expectedMtimeMs) > 1) {
     const err = new Error(`Project file modified externally: ${filePath}`);
     err.code = 'MTIME_CONFLICT';
     throw err;

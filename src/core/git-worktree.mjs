@@ -56,8 +56,9 @@ async function findDefaultBranchForRepo(repoRealPath, projectRepos) {
 
 /**
  * Resolve the parent repository path and defaultBranch for a git worktree.
- * Reads `<worktreePath>/.git` (`gitdir: ...`) when present, stripping `/.git/worktrees/<name>`
- * (`<gitdir>/../../..`) and verifying the parent repo exists on disk.
+ * Reads `<worktreePath>/.git` (`gitdir: ...`) when present, verifying it points to a
+ * `.../worktrees/<name>` directory, walking up 3 levels for standard `.git` repos or
+ * 2 levels for bare repos, and verifying `HEAD` exists in the parent repo.
  * Falls back to matching `projectRepos` by parent directory basename when missing on disk.
  *
  * @param {string} worktreePath
@@ -123,9 +124,43 @@ export async function resolveParentRepo(worktreePath, projectRepos = []) {
     ? path.resolve(rawGitDir)
     : path.resolve(worktreePath, rawGitDir);
 
-  const parentCandidate = path.resolve(resolvedGitDir, '..', '..', '..');
+  try {
+    await fs.access(resolvedGitDir);
+  } catch {
+    return { parentRepoPath: null, defaultBranch: null };
+  }
+
+  const worktreesParentDir = path.dirname(resolvedGitDir);
+  if (path.basename(worktreesParentDir) !== 'worktrees') {
+    return { parentRepoPath: null, defaultBranch: null };
+  }
+
+  const gitCommonDir = path.dirname(worktreesParentDir);
+  const isStandardRepo = path.basename(gitCommonDir) === '.git';
+  const parentCandidate = isStandardRepo
+    ? path.resolve(resolvedGitDir, '..', '..', '..')
+    : path.resolve(resolvedGitDir, '..', '..');
+
   const parentRepoPath = await tryRealpath(parentCandidate);
   if (!parentRepoPath) {
+    return { parentRepoPath: null, defaultBranch: null };
+  }
+
+  const headCandidates = isStandardRepo
+    ? [path.join(parentRepoPath, '.git', 'HEAD'), path.join(parentRepoPath, 'HEAD')]
+    : [path.join(parentRepoPath, 'HEAD'), path.join(parentRepoPath, '.git', 'HEAD')];
+
+  let hasHead = false;
+  for (const headPath of headCandidates) {
+    try {
+      await fs.access(headPath);
+      hasHead = true;
+      break;
+    } catch {
+      // Try next candidate
+    }
+  }
+  if (!hasHead) {
     return { parentRepoPath: null, defaultBranch: null };
   }
 
@@ -281,7 +316,7 @@ export async function inspectWorktree(worktreePath, options = {}) {
   const parsed = parseGitStatusPorcelainV2(statusStdout);
   let aheadCount = parsed.aheadCount;
 
-  if (!parsed.hasUpstream && !parsed.isDetached && !parsed.isInitial) {
+  if (!parsed.hasUpstream && !parsed.isInitial) {
     try {
       const { stdout: revStdout } = await runGit([
         '-C',

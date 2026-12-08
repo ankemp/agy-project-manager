@@ -126,3 +126,51 @@ test('deleteLocalBranch protects main/master/defaultBranch and distinguishes -d 
     await sb.cleanup();
   }
 });
+
+test('resolveParentRepo handles bare parent repo and rejects non-worktree gitdir; detached HEAD with local commit is unpushed', async () => {
+  const sb = await createTestSandbox();
+  try {
+    // Bare repo + linked worktree
+    const bareRepo = path.join(sb.reposDir, 'bare-app.git');
+    await fs.mkdir(bareRepo, { recursive: true });
+    await execFile('git', ['init', '--bare', bareRepo]);
+    const seed = path.join(sb.reposDir, 'seed');
+    await fs.mkdir(seed, { recursive: true });
+    await execFile('git', ['init', '-b', 'main', seed]);
+    await execFile('git', ['-C', seed, 'config', 'user.email', 't@t.dev']);
+    await execFile('git', ['-C', seed, 'config', 'user.name', 'Test']);
+    await fs.writeFile(path.join(seed, 'a.txt'), 'a');
+    await execFile('git', ['-C', seed, 'add', '.']);
+    await execFile('git', ['-C', seed, 'commit', '-m', 'init']);
+    await execFile('git', ['-C', seed, 'remote', 'add', 'origin', bareRepo]);
+    await execFile('git', ['-C', seed, 'push', '-u', 'origin', 'main']);
+
+    const bareWt = path.join(sb.worktreesDir, 'bare-app', 'wt1');
+    await fs.mkdir(path.dirname(bareWt), { recursive: true });
+    await execFile('git', ['-C', bareRepo, 'worktree', 'add', '-b', 'wt1', bareWt, 'main']);
+    const bareRes = await resolveParentRepo(bareWt);
+    assert.equal(bareRes.parentRepoPath, await fs.realpath(bareRepo));
+
+    // Submodule-style non-worktree .git pointer must NOT resolve to parent
+    const fakeSub = path.join(sb.worktreesDir, 'sub', 'mod1');
+    const fakeModules = path.join(sb.reposDir, 'host', '.git', 'modules', 'mod1');
+    await fs.mkdir(fakeSub, { recursive: true });
+    await fs.mkdir(fakeModules, { recursive: true });
+    await fs.writeFile(path.join(fakeSub, '.git'), `gitdir: ${fakeModules}\n`);
+    const subRes = await resolveParentRepo(fakeSub);
+    assert.equal(subRes.parentRepoPath, null);
+
+    // Detached HEAD with local commit -> unpushed
+    const { worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'det_wt', { withRemote: true });
+    await execFile('git', ['-C', worktreePath, 'checkout', '--detach']);
+    await fs.writeFile(path.join(worktreePath, 'd.txt'), 'detached commit');
+    await execFile('git', ['-C', worktreePath, 'add', 'd.txt']);
+    await execFile('git', ['-C', worktreePath, 'commit', '-m', 'detached local']);
+    const detStatus = await inspectWorktree(worktreePath, { worktreesDir: sb.worktreesDir });
+    assert.equal(detStatus.isDetached, true);
+    assert.equal(detStatus.state, 'unpushed');
+    assert.equal(detStatus.aheadCount, 1);
+  } finally {
+    await sb.cleanup();
+  }
+});
