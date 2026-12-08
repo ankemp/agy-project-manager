@@ -52,6 +52,34 @@
             Clear
           </button>
         </div>
+        <div class="header-controls">
+          <div class="filter-chips" role="group" aria-label="Project filters">
+            <button
+              id="toggle-hide-no-cleanup"
+              type="button"
+              class="filter-chip"
+              aria-pressed="false"
+            >
+              Has cleanup
+            </button>
+            <button
+              id="toggle-hide-no-conversations"
+              type="button"
+              class="filter-chip"
+              aria-pressed="false"
+            >
+              Has conversations
+            </button>
+          </div>
+          <div class="sort-control">
+            <label class="sort-label" for="sort-select">Sort</label>
+            <select id="sort-select" class="sort-select">
+              <option value="last-updated">Last updated</option>
+              <option value="last-prompted">Last prompted</option>
+              <option value="name">Name (A–Z)</option>
+            </select>
+          </div>
+        </div>
       </header>
 
       <section id="banners-region" class="banners-region" aria-live="polite"></section>

@@ -4,6 +4,11 @@ import {
   applyHostStyleVariables,
   applyHostFonts,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  filterAndSortProjects,
+  formatRelativeTime,
+  countArchivedOlderThan,
+} from './project-view-utils.mjs';
 
 const app = new App({ name: 'AGY Project Manager', version: '0.1.0' }, {});
 
@@ -15,6 +20,9 @@ const state = {
   data: null,
   filterText: '',
   userEditedFilter: false,
+  hideNoCleanup: false,
+  hideNoConversations: false,
+  sortBy: 'last-updated',
   collapsedProjects: new Set(),
   inlineConfirm: null,
   modal: null,
@@ -36,6 +44,9 @@ const dom = {
   refreshBtn: document.getElementById('refresh-btn'),
   filterInput: document.getElementById('filter-input'),
   filterClearBtn: document.getElementById('filter-clear-btn'),
+  toggleHideNoCleanup: document.getElementById('toggle-hide-no-cleanup'),
+  toggleHideNoConversations: document.getElementById('toggle-hide-no-conversations'),
+  sortSelect: document.getElementById('sort-select'),
   bannersRegion: document.getElementById('banners-region'),
   toastRegion: document.getElementById('toast-region'),
   contentRegion: document.getElementById('content-region'),
@@ -250,8 +261,13 @@ function closeActiveOverlay() {
   }
 }
 
-function openModal(modalData) {
-  state.lastFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+function openModal(modalData, triggerEl = null) {
+  state.lastFocusEl =
+    triggerEl instanceof HTMLElement
+      ? triggerEl
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
   state.inlineConfirm = null;
   state.modal = modalData;
   renderModal();
@@ -720,26 +736,49 @@ function matchesQuery(needle, ...values) {
   return values.some((v) => typeof v === 'string' && v.toLowerCase().includes(needle));
 }
 
-function filterProjects(projects, query) {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return projects;
+function renderProjectMetaBar(project) {
+  const convs = project.conversations || {
+    totalCount: 0,
+    activeCount: 0,
+    archivedCount: 0,
+    archivedBytes: 0,
+    archivedConversations: [],
+  };
+  const convLabel = convs.totalCount === 1 ? '1 conv' : `${convs.totalCount} convs`;
+  const archivedLabel =
+    convs.archivedCount > 0
+      ? `${convs.archivedCount} archived (${formatBytes(convs.archivedBytes)})`
+      : null;
 
-  const filtered = [];
-  for (const project of projects) {
-    if (matchesQuery(needle, project.name, project.id)) {
-      filtered.push(project);
-      continue;
-    }
-    const matchingEnvs = project.environments.filter(
-      (env) =>
-        matchesQuery(needle, env.name, env.id, env.state) ||
-        env.worktrees.some((wt) => matchesQuery(needle, wt.branch, wt.path, wt.folderUri)),
-    );
-    if (matchingEnvs.length > 0) {
-      filtered.push({ ...project, environments: matchingEnvs });
-    }
-  }
-  return filtered;
+  const isPromptedSort = state.sortBy === 'last-prompted';
+  const relTs = formatRelativeTime(isPromptedSort ? project.lastPromptedMs : project.lastUpdatedMs);
+  const tsPrefix = isPromptedSort ? 'Prompted' : 'Updated';
+  const tsText = relTs === 'Never' ? `${tsPrefix}: Never` : `${tsPrefix} ${relTs}`;
+
+  return el('div', { className: 'project-meta-bar' }, [
+    el('div', { className: 'project-meta-stats' }, [
+      el('span', { className: 'project-meta-item', textContent: convLabel }),
+      archivedLabel ? el('span', { className: 'project-meta-item', textContent: archivedLabel }) : null,
+      el('span', { className: 'project-meta-item', textContent: tsText }),
+    ]),
+    convs.archivedCount > 0
+      ? el('div', { className: 'project-meta-actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            disabled: Boolean(state.busyKey),
+            textContent: 'Purge archived…',
+            onClick: (e) => {
+              e.stopPropagation();
+              openModal(
+                { kind: 'purge-archived', project, amount: 30, unit: 'days' },
+                e.currentTarget,
+              );
+            },
+          }),
+        ])
+      : null,
+  ]);
 }
 
 function renderProjectCard(project) {
@@ -786,6 +825,7 @@ function renderProjectCard(project) {
         ]),
       ],
     ),
+    renderProjectMetaBar(project),
     !isCollapsed
       ? project.environments.length > 0
         ? el(
@@ -1104,6 +1144,15 @@ function renderHeaderControls() {
     dom.filterInput.value = state.filterText;
   }
   dom.filterClearBtn.classList.toggle('hidden', state.filterText.length === 0);
+  if (dom.toggleHideNoCleanup) {
+    dom.toggleHideNoCleanup.setAttribute('aria-pressed', String(state.hideNoCleanup));
+  }
+  if (dom.toggleHideNoConversations) {
+    dom.toggleHideNoConversations.setAttribute('aria-pressed', String(state.hideNoConversations));
+  }
+  if (dom.sortSelect && dom.sortSelect.value !== state.sortBy) {
+    dom.sortSelect.value = state.sortBy;
+  }
 
   const pills = [];
   if (summary) {
@@ -1262,23 +1311,50 @@ function renderContent() {
     return;
   }
 
+  const allProjects = state.data.projects || [];
   const needle = state.filterText.trim().toLowerCase();
-  const projects = filterProjects(state.data.projects || [], state.filterText);
+  const hasActiveFilters = Boolean(needle) || state.hideNoCleanup || state.hideNoConversations;
+  const projects = filterAndSortProjects(allProjects, {
+    filterText: state.filterText,
+    hideNoCleanup: state.hideNoCleanup,
+    hideNoConversations: state.hideNoConversations,
+    sortBy: state.sortBy,
+  });
   const nodes = [];
 
   if (projects.length === 0) {
+    const emptyTitle =
+      allProjects.length > 0 && hasActiveFilters
+        ? needle
+          ? 'No matching projects or environments'
+          : 'No projects match active filters'
+        : 'No Antigravity user projects found';
+    const emptyHint =
+      allProjects.length > 0 && hasActiveFilters
+        ? needle
+          ? `No results matched "${state.filterText}" with the current filter settings.`
+          : 'Try turning off one of the active filter toggles.'
+        : 'Projects appear here when created in ~/.gemini/config/projects/.';
+
     nodes.push(
       el('div', { className: 'empty-state' }, [
-        el('div', {
-          className: 'empty-state-title',
-          textContent: needle ? 'No matching projects or environments' : 'No Antigravity user projects found',
-        }),
-        el('div', {
-          className: 'hint-text',
-          textContent: needle
-            ? `No results matched "${state.filterText}".`
-            : 'Projects appear here when created in ~/.gemini/config/projects/.',
-        }),
+        el('div', { className: 'empty-state-title', textContent: emptyTitle }),
+        el('div', { className: 'hint-text', textContent: emptyHint }),
+        allProjects.length > 0 && hasActiveFilters
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-secondary btn-sm',
+              textContent: 'Reset filters',
+              onClick: () => {
+                state.userEditedFilter = true;
+                state.filterText = '';
+                state.hideNoCleanup = false;
+                state.hideNoConversations = false;
+                renderHeaderControls();
+                renderContent();
+              },
+            })
+          : null,
       ]),
     );
   } else {
@@ -1459,6 +1535,30 @@ function wireEvents() {
     renderContent();
     dom.filterInput.focus();
   });
+
+  if (dom.toggleHideNoCleanup) {
+    dom.toggleHideNoCleanup.addEventListener('click', () => {
+      state.hideNoCleanup = !state.hideNoCleanup;
+      renderHeaderControls();
+      renderContent();
+    });
+  }
+
+  if (dom.toggleHideNoConversations) {
+    dom.toggleHideNoConversations.addEventListener('click', () => {
+      state.hideNoConversations = !state.hideNoConversations;
+      renderHeaderControls();
+      renderContent();
+    });
+  }
+
+  if (dom.sortSelect) {
+    dom.sortSelect.addEventListener('change', (e) => {
+      state.sortBy = e.target.value;
+      renderHeaderControls();
+      renderContent();
+    });
+  }
 
   dom.confirmModal.addEventListener('click', (e) => {
     if (e.target === dom.confirmModal) {
