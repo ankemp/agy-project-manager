@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SORT_MODES,
+  matchesQuery,
   filterAndSortProjects,
   formatRelativeTime,
   countArchivedOlderThan,
@@ -127,4 +128,18 @@ test('formatRelativeTime formats null and relative intervals', () => {
   assert.equal(formatRelativeTime(now - 5 * 60_000, now), '5m ago');
   assert.equal(formatRelativeTime(now - 3 * 3_600_000, now), '3h ago');
   assert.equal(formatRelativeTime(now - 5 * 86_400_000, now), '5d ago');
+});
+
+test('formatRelativeTime handles 360-364 days without returning 0y ago', () => {
+  const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+  assert.equal(formatRelativeTime(now - 360 * 86_400_000, now), '11mo ago');
+  assert.equal(formatRelativeTime(now - 362 * 86_400_000, now), '11mo ago');
+  assert.equal(formatRelativeTime(now - 364 * 86_400_000, now), '11mo ago');
+  assert.equal(formatRelativeTime(now - 365 * 86_400_000, now), '1y ago');
+});
+
+test('matchesQuery is exported and performs case-insensitive matching', () => {
+  assert.equal(matchesQuery('', 'anything'), true);
+  assert.equal(matchesQuery('foo', 'Bar', 'my-FOO-repo'), true);
+  assert.equal(matchesQuery('baz', 'Bar', null), false);
 });

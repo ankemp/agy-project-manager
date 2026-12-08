@@ -7,7 +7,14 @@ const UNIT_MS = {
   months: 30 * DAY_MS,
 };
 
-function matchesQuery(needle, ...values) {
+/**
+ * Return true when needle is empty or matches any string value (needle must be lowercased).
+ *
+ * @param {string} needle
+ * @param {...unknown} values
+ * @returns {boolean}
+ */
+export function matchesQuery(needle, ...values) {
   if (!needle) return true;
   return values.some((v) => typeof v === 'string' && v.toLowerCase().includes(needle));
 }
@@ -136,9 +143,8 @@ export function formatRelativeTime(ms, nowMs = Date.now()) {
   if (days < 30) {
     return `${days}d ago`;
   }
-  const months = Math.floor(days / 30);
-  if (months < 12) {
-    return `${months}mo ago`;
+  if (days < 365) {
+    return `${Math.min(11, Math.floor(days / 30))}mo ago`;
   }
   const years = Math.floor(days / 365);
   return `${years}y ago`;

@@ -5,12 +5,13 @@ import {
   applyHostFonts,
 } from '@modelcontextprotocol/ext-apps';
 import {
+  matchesQuery,
   filterAndSortProjects,
   formatRelativeTime,
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
 
-const app = new App({ name: 'AGY Project Manager', version: '0.1.0' }, {});
+const app = new App({ name: 'AGY Project Manager', version: '0.2.0' }, {});
 
 const state = {
   loading: true,
@@ -236,7 +237,9 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
     state.data = res.structuredContent;
     syncCruftSelections(state.data?.cruft);
   } catch (err) {
-    state.error = err?.message || 'Failed to fetch AGY project state';
+    if (!preserveError || !state.error) {
+      state.error = err?.message || 'Failed to fetch AGY project state';
+    }
   } finally {
     state.loading = false;
     state.refreshing = false;
@@ -566,6 +569,7 @@ async function submitPurgeArchived(project, amount, unit) {
 
     state.modal = null;
     state.lastFocusEl = null;
+    renderModal();
 
     if (res?.isError || !sc.ok || errorMsgs.length > 0) {
       const deletedCount = sc.deletedCount ?? 0;
@@ -582,14 +586,15 @@ async function submitPurgeArchived(project, amount, unit) {
 
     const deletedCount = sc.deletedCount ?? 0;
     const freedBytes = sc.freedBytes ?? 0;
+    await fetchState({ silent: true });
     showToast(
       `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed).`,
       'success',
     );
-    await fetchState({ silent: true });
   } catch (err) {
     state.modal = null;
     state.lastFocusEl = null;
+    renderModal();
     state.error = err?.message || 'Failed to purge archived conversations';
     await fetchState({ silent: true, preserveError: true });
   } finally {
@@ -811,11 +816,6 @@ function renderEnvironmentRow(project, env) {
         })
       : null,
   ]);
-}
-
-function matchesQuery(needle, ...values) {
-  if (!needle) return true;
-  return values.some((v) => typeof v === 'string' && v.toLowerCase().includes(needle));
 }
 
 function renderProjectMetaBar(project) {
@@ -1454,7 +1454,8 @@ function renderContent() {
 }
 
 function renderPurgeArchivedModal(modal) {
-  const project = modal.project;
+  const project =
+    state.data?.projects?.find((p) => p.id === modal.project?.id) ?? modal.project;
   const archivedConversations = project?.conversations?.archivedConversations || [];
   if (!['days', 'weeks', 'months'].includes(modal.unit)) {
     modal.unit = 'days';
