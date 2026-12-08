@@ -59,11 +59,15 @@ function validationError(message) {
 }
 
 function formatSummaryText(summary) {
+  const archivedSuffix =
+    (summary.archivedConversationCount ?? 0) > 0
+      ? `, ${summary.archivedConversationCount} archived chats`
+      : '';
   return (
     `AGY Project Manager: ${summary.projectCount} projects, ` +
     `${summary.environmentCount} environments ` +
     `(${summary.dirtyCount} dirty, ${summary.unpushedCount} unpushed, ${summary.missingCount} missing), ` +
-    `${summary.cruftCount} cruft items.`
+    `${summary.cruftCount} cruft items${archivedSuffix}.`
   );
 }
 
@@ -174,8 +178,19 @@ async function handleCleanupCruftTool(config, args) {
   return toolResult(text, res);
 }
 
-async function handlePurgeArchivedConversationsTool(config, args) {
-  const res = await purgeArchivedConversations(config, {
+/**
+ * Execute the app_purge_archived_conversations tool and format partial-failure or success output.
+ *
+ * @param {{ projectsDir?: string, worktreesDir?: string, antigravityDir?: string, env?: Record<string, string | undefined> }} config
+ * @param {{ projectId: string, amount: number, unit: 'days' | 'weeks' | 'months', dryRun?: boolean }} args
+ * @param {typeof purgeArchivedConversations} [purgeFn]
+ */
+export async function handlePurgeArchivedConversationsTool(
+  config,
+  args,
+  purgeFn = purgeArchivedConversations,
+) {
+  const res = await purgeFn(config, {
     projectId: args.projectId,
     amount: args.amount,
     unit: args.unit,
@@ -185,9 +200,14 @@ async function handlePurgeArchivedConversationsTool(config, args) {
 
   let text;
   if (!res.ok) {
-    text =
-      res.errors?.[0]?.message ||
-      `Failed to purge archived conversations for ${args.projectId}.`;
+    if (res.deletedCount > 0) {
+      const errCount = res.errors?.length ?? 0;
+      text = `Purged ${res.deletedCount} archived conversation(s) (${res.freedBytes} bytes), with ${errCount} error(s): ${res.errors?.[0]?.message || 'unknown error'}`;
+    } else {
+      text =
+        res.errors?.[0]?.message ||
+        `Failed to purge archived conversations for ${args.projectId}.`;
+    }
   } else if (res.dryRun) {
     text = `Preview: ${res.matchedCount} archived conversation(s) matched (${res.matchedBytes} bytes).`;
   } else {
@@ -227,7 +247,7 @@ export function createMcpServer(options = {}) {
 
   const server = new McpServer({
     name: 'agy-project-manager',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   server.registerResource(
@@ -297,6 +317,8 @@ export function createMcpServer(options = {}) {
           return {
             id: project.id,
             name: project.name,
+            hasCleanup: project.hasCleanup,
+            archivedConversationCount: project.conversations?.archivedCount ?? 0,
             environments: envs.map((env) => ({
               id: env.id,
               name: env.name,
@@ -305,7 +327,7 @@ export function createMcpServer(options = {}) {
             })),
           };
         })
-        .filter((project) => includeClean || project.environments.length > 0);
+        .filter((project) => includeClean || project.environments.length > 0 || project.hasCleanup);
 
       const text =
         `${formatSummaryText(state.summary)} ` +
@@ -397,7 +419,7 @@ export function createMcpServer(options = {}) {
       title: 'Purge Archived Conversations',
       description: 'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
       inputSchema: {
-        projectId: z.string().min(1),
+        projectId: z.string().trim().min(1),
         amount: z.number().int().min(1).max(3650),
         unit: z.enum(['days', 'weeks', 'months']),
         dryRun: z.boolean().optional().default(false),

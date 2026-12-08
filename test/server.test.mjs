@@ -14,7 +14,12 @@ import {
   writeAnnotationPbtxt,
 } from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
-import { createMcpServer, APP_RESOURCE_URI, APP_MIME_TYPE } from '../src/server/server.mjs';
+import {
+  createMcpServer,
+  handlePurgeArchivedConversationsTool,
+  APP_RESOURCE_URI,
+  APP_MIME_TYPE,
+} from '../src/server/server.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -384,7 +389,7 @@ test('app_purge_archived_conversations supports dryRun preview and contained dis
       `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
     );
     await fs.mkdir(path.join(sb.rootDir, 'conversations'), { recursive: true });
-    await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-old-1.pb'), Buffer.alloc(1024));
+    await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-old-1.db'), Buffer.alloc(1024));
     await fs.mkdir(path.join(sb.rootDir, 'brain', 'c-old-1'), { recursive: true });
     await fs.writeFile(path.join(sb.rootDir, 'brain', 'c-old-1', 'notes.md'), Buffer.alloc(512));
 
@@ -428,6 +433,104 @@ test('app_purge_archived_conversations supports dryRun preview and contained dis
       assert.equal(purgeRes.structuredContent.deletedCount, 1);
       assert.ok(purgeRes.structuredContent.freedBytes > 0);
       assert.equal(purgeRes.structuredContent.method, 'disk');
+      await assert.rejects(() => fs.stat(path.join(sb.rootDir, 'conversations', 'c-old-1.db')));
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('list_projects parity includes archived cleanup projects, whitespace projectId is rejected, and partial purge errors report counts', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'zeta', 'env_clean', { withRemote: true });
+    await writeProjectJson(sb.projectsDir, 'p-zeta.json', {
+      id: 'p-zeta',
+      name: 'zeta',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      environments: { environments: [{ id: 'e-z1', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+    });
+
+    const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
+    createConversationDb(sb.rootDir, [
+      {
+        conversation_id: 'c-zeta-1',
+        project_id: 'p-zeta',
+        parent_conversation_id: '',
+        title: 'Archived zeta chat',
+        last_modified_time: '2026-01-01 00:00:00+00:00',
+        last_user_input_time: '2026-01-01 00:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+    await writeAnnotationPbtxt(
+      sb.rootDir,
+      'c-zeta-1',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      antigravityDir: sb.rootDir,
+      appHtmlPath: htmlPath,
+      env: {},
+    });
+
+    try {
+      const allRes = await conn.client.callTool({
+        name: 'list_projects',
+        arguments: { includeClean: true },
+      });
+      assert.equal(allRes.isError ?? false, false);
+      assert.equal(allRes.structuredContent.projects.length, 1);
+      assert.equal(allRes.structuredContent.projects[0].hasCleanup, true);
+      assert.equal(allRes.structuredContent.projects[0].archivedConversationCount, 1);
+      assert.ok(allRes.content[0].text.includes('1 archived chats'));
+
+      const filteredRes = await conn.client.callTool({
+        name: 'list_projects',
+        arguments: { includeClean: false },
+      });
+      assert.equal(filteredRes.isError ?? false, false);
+      assert.equal(filteredRes.structuredContent.projects.length, 1);
+      assert.equal(filteredRes.structuredContent.projects[0].id, 'p-zeta');
+      assert.equal(filteredRes.structuredContent.projects[0].hasCleanup, true);
+      assert.equal(filteredRes.structuredContent.projects[0].archivedConversationCount, 1);
+      assert.deepEqual(filteredRes.structuredContent.projects[0].environments, []);
+
+      const whitespaceRes = await conn.client.callTool({
+        name: 'app_purge_archived_conversations',
+        arguments: {
+          projectId: '   ',
+          amount: 30,
+          unit: 'days',
+          dryRun: true,
+        },
+      });
+      assert.equal(whitespaceRes.isError, true);
+
+      const partialErrRes = await handlePurgeArchivedConversationsTool(
+        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir, antigravityDir: sb.rootDir, env: {} },
+        { projectId: 'p-zeta', amount: 30, unit: 'days', dryRun: false },
+        async () => ({
+          ok: false,
+          deletedCount: 2,
+          freedBytes: 2048,
+          errors: [{ conversationId: 'c3', message: 'EPERM' }],
+        }),
+      );
+      assert.equal(partialErrRes.isError, true);
+      assert.match(
+        partialErrRes.content[0].text,
+        /Purged 2 archived conversation\(s\) \(2048 bytes\), with 1 error\(s\): EPERM/,
+      );
     } finally {
       await conn.close();
     }
