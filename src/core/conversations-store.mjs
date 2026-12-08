@@ -46,8 +46,12 @@ export function parseAnnotationPbtxt(text) {
     return { archived: false, archivedAtMs: null, title: null };
   }
 
-  const archived = /(?:^|\s)archived:\s*true(?:\s|$)/.test(text);
-  const tsMatch = text.match(
+  const titleMatch = text.match(/title:\s*"((?:\\.|[^"\\])*)"/);
+  const title = titleMatch ? unescapePbtxtString(titleMatch[1]) : null;
+
+  const stripped = text.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  const archived = /(?:^|\s)archived:\s*true(?:\s|$)/.test(stripped);
+  const tsMatch = stripped.match(
     /archival_status_timestamp:\s*\{[^}]*seconds:\s*(\d+)(?:[^}]*nanos:\s*(\d+))?[^}]*\}/
   );
 
@@ -60,9 +64,6 @@ export function parseAnnotationPbtxt(text) {
       archivedAtMs = ms;
     }
   }
-
-  const titleMatch = text.match(/title:\s*"((?:\\.|[^"\\])*)"/);
-  const title = titleMatch ? unescapePbtxtString(titleMatch[1]) : null;
 
   return { archived, archivedAtMs, title };
 }
@@ -86,51 +87,70 @@ export function parseSqliteTimestampMs(value) {
   );
   if (!match) {
     const fallback = Date.parse(trimmed);
-    return Number.isNaN(fallback) ? null : fallback;
+    return !Number.isFinite(fallback) || fallback <= 0 ? null : fallback;
   }
 
   const [, datePart, timePart, fracPart, tzPart] = match;
   const msPart = fracPart ? `.${fracPart.slice(0, 3).padEnd(3, '0')}` : '';
   const tz = tzPart || 'Z';
   const parsed = Date.parse(`${datePart}T${timePart}${msPart}${tz}`);
-  return Number.isNaN(parsed) ? null : parsed;
+  return !Number.isFinite(parsed) || parsed <= 0 ? null : parsed;
 }
 
-async function safeLstat(targetPath) {
+const IGNORED_ARTIFACT_ERROR_CODES = new Set([
+  'PATH_OUTSIDE_ROOT',
+  'EACCES',
+  'EISDIR',
+  'ELOOP',
+  'ENOENT',
+  'ENOTDIR',
+]);
+
+function isIgnoredArtifactError(err) {
+  return Boolean(err && IGNORED_ARTIFACT_ERROR_CODES.has(err.code));
+}
+
+/**
+ * Build candidate on-disk artifact paths for a conversation ID, ordered with data artifacts
+ * first and the archival annotation file last.
+ * @param {string} antigravityDir
+ * @param {string} id
+ * @returns {string[]}
+ */
+export function buildConversationArtifactPaths(antigravityDir, id) {
+  assertSafeConversationId(id);
+  return [
+    path.join(antigravityDir, 'conversations', `${id}.db`),
+    path.join(antigravityDir, 'conversations', `${id}.db-shm`),
+    path.join(antigravityDir, 'conversations', `${id}.db-wal`),
+    path.join(antigravityDir, 'presence', `${id}.lock`),
+    path.join(antigravityDir, 'brain', id),
+    path.join(antigravityDir, 'annotations', `${id}.pbtxt`),
+  ];
+}
+
+/**
+ * Call lstat on targetPath, returning null on ENOENT or ENOTDIR.
+ * @param {string} targetPath
+ * @returns {Promise<import('node:fs').Stats | null>}
+ */
+export async function safeLstat(targetPath) {
   try {
     return await fs.lstat(targetPath);
   } catch (err) {
-    if (err?.code === 'ENOENT') {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
       return null;
     }
     throw err;
   }
 }
 
-async function safeFileBytes(targetPath, rootDir) {
-  const safePath = assertSafeContainedPath(targetPath, rootDir);
-  const stat = await safeLstat(safePath);
-  if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
-    return 0;
-  }
-  return stat.size;
-}
-
-async function sumDirectoryBytes(dirPath, rootDir) {
-  const safeDir = assertSafeContainedPath(dirPath, rootDir);
-  const rootStat = await safeLstat(safeDir);
-  if (!rootStat || rootStat.isSymbolicLink()) {
-    return 0;
-  }
-  if (!rootStat.isDirectory()) {
-    return rootStat.isFile() ? rootStat.size : 0;
-  }
-
+async function sumDirectoryBytes(safeDir, rootDir) {
   let entries;
   try {
     entries = await fs.readdir(safeDir, { withFileTypes: true });
   } catch (err) {
-    if (err?.code === 'ENOENT') {
+    if (isIgnoredArtifactError(err)) {
       return 0;
     }
     throw err;
@@ -142,13 +162,47 @@ async function sumDirectoryBytes(dirPath, rootDir) {
       continue;
     }
     const childPath = path.join(safeDir, entry.name);
-    if (entry.isDirectory()) {
-      total += await sumDirectoryBytes(childPath, rootDir);
-    } else if (entry.isFile()) {
-      total += await safeFileBytes(childPath, rootDir);
-    }
+    total += await measureArtifactBytes(childPath, rootDir);
   }
   return total;
+}
+
+/**
+ * Measure on-disk byte size for a candidate artifact inside antigravityDir without following symlinks.
+ * @param {string} candidatePath
+ * @param {string} antigravityDir
+ * @returns {Promise<number>}
+ */
+export async function measureArtifactBytes(candidatePath, antigravityDir) {
+  let lexicalStat;
+  try {
+    lexicalStat = await safeLstat(candidatePath);
+  } catch (err) {
+    if (isIgnoredArtifactError(err)) {
+      return 0;
+    }
+    throw err;
+  }
+
+  if (!lexicalStat || lexicalStat.isSymbolicLink()) {
+    return 0;
+  }
+
+  try {
+    const safePath = assertSafeContainedPath(candidatePath, antigravityDir);
+    if (lexicalStat.isFile()) {
+      return lexicalStat.size;
+    }
+    if (lexicalStat.isDirectory()) {
+      return await sumDirectoryBytes(safePath, antigravityDir);
+    }
+    return 0;
+  } catch (err) {
+    if (isIgnoredArtifactError(err)) {
+      return 0;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -172,29 +226,24 @@ export async function computeConversationDiskBytes(antigravityDir, conversationI
     }
   }
 
-  const rootStat = await safeLstat(antigravityDir);
-  if (!rootStat || !rootStat.isDirectory()) {
+  let rootStat;
+  try {
+    rootStat = await fs.stat(antigravityDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return 0;
+    }
+    throw err;
+  }
+  if (!rootStat.isDirectory()) {
     return 0;
   }
 
   let totalBytes = 0;
   for (const id of uniqueIds) {
-    const fileCandidates = [
-      path.join(antigravityDir, 'conversations', `${id}.db`),
-      path.join(antigravityDir, 'conversations', `${id}.db-shm`),
-      path.join(antigravityDir, 'conversations', `${id}.db-wal`),
-      path.join(antigravityDir, 'annotations', `${id}.pbtxt`),
-      path.join(antigravityDir, 'presence', `${id}.lock`),
-    ];
-
-    for (const candidate of fileCandidates) {
-      totalBytes += await safeFileBytes(candidate, antigravityDir);
+    for (const candidate of buildConversationArtifactPaths(antigravityDir, id)) {
+      totalBytes += await measureArtifactBytes(candidate, antigravityDir);
     }
-
-    totalBytes += await sumDirectoryBytes(
-      path.join(antigravityDir, 'brain', id),
-      antigravityDir
-    );
   }
 
   return totalBytes;
@@ -204,7 +253,7 @@ function readConversationDbRows(antigravityDir) {
   const dbPath = path.join(antigravityDir, 'conversation_summaries.db');
   let db;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
     const summaryRows = db
       .prepare(
         `SELECT
@@ -286,25 +335,35 @@ async function hasOnDiskArtifact(antigravityDir, id) {
   ];
 
   for (const candidate of candidates) {
-    const safePath = assertSafeContainedPath(candidate, antigravityDir);
-    const stat = await safeLstat(safePath);
-    if (stat && !stat.isSymbolicLink()) {
+    try {
+      const stat = await safeLstat(candidate);
+      if (!stat || stat.isSymbolicLink()) {
+        continue;
+      }
+      assertSafeContainedPath(candidate, antigravityDir);
       return true;
+    } catch (err) {
+      if (isIgnoredArtifactError(err)) {
+        continue;
+      }
+      throw err;
     }
   }
   return false;
 }
 
 async function readAnnotation(antigravityDir, id) {
-  const annotationPath = assertSafeContainedPath(
-    path.join(antigravityDir, 'annotations', `${id}.pbtxt`),
-    antigravityDir
-  );
+  const candidate = path.join(antigravityDir, 'annotations', `${id}.pbtxt`);
   try {
+    const stat = await safeLstat(candidate);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+      return { archived: false, archivedAtMs: null, title: null };
+    }
+    const annotationPath = assertSafeContainedPath(candidate, antigravityDir);
     const text = await fs.readFile(annotationPath, 'utf8');
     return parseAnnotationPbtxt(text);
   } catch (err) {
-    if (err?.code === 'ENOENT') {
+    if (isIgnoredArtifactError(err)) {
       return { archived: false, archivedAtMs: null, title: null };
     }
     throw err;

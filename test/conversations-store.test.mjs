@@ -200,3 +200,91 @@ test('loadProjectConversations marks archived conversation as running if root or
     await sandbox.cleanup();
   }
 });
+
+test('parseSqliteTimestampMs returns null for Go zero-value and pre-epoch timestamps', () => {
+  assert.equal(parseSqliteTimestampMs('0001-01-01 00:00:00+00:00'), null);
+  assert.equal(parseSqliteTimestampMs('0001-01-01T00:00:00Z'), null);
+  assert.equal(parseSqliteTimestampMs('1970-01-01 00:00:00+00:00'), null);
+});
+
+test('parseAnnotationPbtxt ignores archived:true inside quoted title strings', () => {
+  const parsed = parseAnnotationPbtxt(
+    'title:"Fix archived: true bug" last_user_view_time:{seconds:1796743293}'
+  );
+  assert.equal(parsed.archived, false);
+  assert.equal(parsed.archivedAtMs, null);
+  assert.equal(parsed.title, 'Fix archived: true bug');
+});
+
+test('loadProjectConversations and computeConversationDiskBytes ignore internal and dangling symlinks', async () => {
+  const sandbox = await createTestSandbox();
+  try {
+    createConversationDb(sandbox.rootDir, [
+      {
+        conversation_id: 'c-dangling',
+        project_id: 'proj-1',
+        parent_conversation_id: '',
+        title: 'Dangling',
+        last_modified_time: '2026-12-08 12:00:00+00:00',
+        last_user_input_time: '2026-12-08 12:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-internal-link',
+        project_id: 'proj-1',
+        parent_conversation_id: '',
+        title: 'Internal Symlink',
+        last_modified_time: '2026-12-08 12:00:00+00:00',
+        last_user_input_time: '2026-12-08 12:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-good',
+        project_id: 'proj-1',
+        parent_conversation_id: '',
+        title: 'Good',
+        last_modified_time: '2026-12-08 12:00:00+00:00',
+        last_user_input_time: '2026-12-08 12:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.mkdir(path.join(sandbox.rootDir, 'annotations'), { recursive: true });
+    await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-good.db'), Buffer.alloc(128));
+    await fs.symlink('/nonexistent/target/outside.db', path.join(sandbox.rootDir, 'conversations', 'c-dangling.db'));
+    await fs.symlink('/nonexistent/target/outside.pbtxt', path.join(sandbox.rootDir, 'annotations', 'c-dangling.pbtxt'));
+    await fs.symlink(
+      path.join(sandbox.rootDir, 'conversations', 'c-good.db'),
+      path.join(sandbox.rootDir, 'conversations', 'c-internal-link.db')
+    );
+
+    assert.equal(await computeConversationDiskBytes(sandbox.rootDir, ['c-internal-link']), 0);
+
+    const map = await loadProjectConversations(sandbox.rootDir);
+    const proj = map.get('proj-1');
+    assert.ok(proj);
+    assert.equal(proj.totalCount, 1);
+    assert.equal(proj.activeCount, 1);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('computeConversationDiskBytes works when antigravityDir itself is a symlink', async () => {
+  const sandbox = await createTestSandbox();
+  const linkDir = path.join(sandbox.rootDir, 'agy-link');
+  const realDir = path.join(sandbox.rootDir, 'agy-real');
+  try {
+    await fs.mkdir(path.join(realDir, 'conversations'), { recursive: true });
+    await fs.writeFile(path.join(realDir, 'conversations', 'c-1.db'), Buffer.alloc(400));
+    await fs.symlink(realDir, linkDir);
+
+    const bytes = await computeConversationDiskBytes(linkDir, ['c-1']);
+    assert.equal(bytes, 400);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
