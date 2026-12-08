@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson } from './helpers.mjs';
+import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson, createConversationDb, writeAnnotationPbtxt } from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
 import {
@@ -393,6 +393,86 @@ test('out-of-containment dirty repo unlinks with force: false; pruneUnreferenced
     const protRes = await forceDeleteBranch({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { repoPath, branch: 'develop', defaultBranch: 'other' });
     assert.equal(protRes.deleted, false);
     assert.equal(protRes.errorCode, 'PROTECTED_BRANCH');
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('getFullState attaches per-project conversations, timestamps, hasCleanup, and archived conversation summary metrics', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const cleanWt = path.join(sb.worktreesDir, 'clean-repo', 'main_wt');
+    await fs.mkdir(cleanWt, { recursive: true });
+    // Create two projects: one with conversations (1 active + 1 archived), one with zero conversations
+    await writeProjectJson(sb.projectsDir, 'p_with_conv.json', {
+      id: 'p_with_conv',
+      name: 'With Conversations',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      environments: { environments: [] },
+    });
+    await writeProjectJson(sb.projectsDir, 'p_no_conv.json', {
+      id: 'p_no_conv',
+      name: 'No Conversations',
+      updatedAt: '2026-11-15T08:30:00.000Z',
+      environments: { environments: [] },
+    });
+
+    createConversationDb(sb.rootDir, [
+      {
+        conversation_id: 'c-act',
+        project_id: 'p_with_conv',
+        parent_conversation_id: '',
+        title: 'Active',
+        last_modified_time: '2026-12-08 10:00:00.000000+00:00',
+        last_user_input_time: '2026-12-08 09:45:00.000000+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-arch',
+        project_id: 'p_with_conv',
+        parent_conversation_id: '',
+        title: 'Archived',
+        last_modified_time: '2026-11-01 05:00:00.000000+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+    await writeAnnotationPbtxt(
+      sb.rootDir,
+      'c-arch',
+      'title:"Archived" archived:true archival_status_timestamp:{seconds:1793509200 nanos:0}',
+    );
+    await fs.mkdir(path.join(sb.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-act.db'), Buffer.alloc(100));
+    await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-arch.db'), Buffer.alloc(1500));
+
+    // Omit antigravityDir to verify default path.dirname(worktreesDir) isolation
+    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const withConv = state.projects.find((p) => p.id === 'p_with_conv');
+    const noConv = state.projects.find((p) => p.id === 'p_no_conv');
+
+    assert.ok(withConv);
+    assert.equal(withConv.conversations.totalCount, 2);
+    assert.equal(withConv.conversations.activeCount, 1);
+    assert.equal(withConv.conversations.archivedCount, 1);
+    assert.ok(withConv.conversations.archivedBytes >= 1500);
+    assert.equal(withConv.conversations.archivedConversations.length, 1);
+    assert.equal('descendantIds' in withConv.conversations.archivedConversations[0], false);
+    assert.equal(withConv.lastUpdatedMs, Date.parse('2026-12-08T10:00:00.000Z'));
+    assert.equal(withConv.lastPromptedMs, Date.parse('2026-12-08T09:45:00.000Z'));
+    assert.equal(withConv.hasCleanup, true);
+
+    assert.ok(noConv);
+    assert.equal(noConv.conversations.totalCount, 0);
+    assert.equal(noConv.conversations.archivedCount, 0);
+    assert.equal(noConv.lastUpdatedMs, Date.parse('2026-11-15T08:30:00.000Z'));
+    assert.equal(noConv.lastPromptedMs, null);
+    assert.equal(noConv.hasCleanup, false);
+
+    assert.equal(state.summary.archivedConversationCount, 1);
+    assert.equal(state.summary.archivedConversationBytes, withConv.conversations.archivedBytes);
   } finally {
     await sb.cleanup();
   }

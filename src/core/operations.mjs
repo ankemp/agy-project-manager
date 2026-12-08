@@ -21,6 +21,43 @@ import {
   IGNORED_WORKTREE_ENTRIES,
   BACKUP_FILE_RE,
 } from './cruft-scanner.mjs';
+import { loadProjectConversations } from './conversations-store.mjs';
+import { purgeArchivedConversations } from './conversations-purge.mjs';
+
+export { purgeArchivedConversations };
+
+function parseIsoMs(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    return null;
+  }
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function buildProjectConversationPayload(rawConv) {
+  if (!rawConv) {
+    return {
+      totalCount: 0,
+      activeCount: 0,
+      archivedCount: 0,
+      archivedBytes: 0,
+      lastUpdatedMs: null,
+      lastPromptedMs: null,
+      archivedConversations: [],
+    };
+  }
+  return {
+    totalCount: rawConv.totalCount,
+    activeCount: rawConv.activeCount,
+    archivedCount: rawConv.archivedCount,
+    archivedBytes: rawConv.archivedBytes,
+    lastUpdatedMs: rawConv.lastUpdatedMs,
+    lastPromptedMs: rawConv.lastPromptedMs,
+    archivedConversations: rawConv.archivedConversations.map(
+      ({ descendantIds: _descendantIds, ...rest }) => rest,
+    ),
+  };
+}
 
 async function resolveRealOrResolved(targetPath) {
   try {
@@ -209,13 +246,15 @@ async function findDefaultBranchForRepoPath(projectsDir, repoPath, targetBranch)
 }
 
 /**
- * Inspect all user projects, environments, worktrees, and cruft across AGY directories.
- * @param {{ projectsDir: string, worktreesDir: string }} config
+ * Inspect all user projects, environments, worktrees, conversations, and cruft across AGY directories.
+ * @param {{ projectsDir: string, worktreesDir: string, antigravityDir?: string }} config
  */
-export async function getFullState({ projectsDir, worktreesDir }) {
-  const [rawProjects, referencedWorktreePaths] = await Promise.all([
+export async function getFullState({ projectsDir, worktreesDir, antigravityDir }) {
+  const resolvedAntigravityDir = antigravityDir || (worktreesDir ? path.dirname(worktreesDir) : null);
+  const [rawProjects, referencedWorktreePaths, conversationMap] = await Promise.all([
     listUserProjects(projectsDir),
     listAllReferencedWorktreePaths(projectsDir),
+    loadProjectConversations(resolvedAntigravityDir),
   ]);
   const projects = [];
 
@@ -223,6 +262,8 @@ export async function getFullState({ projectsDir, worktreesDir }) {
   let dirtyCount = 0;
   let unpushedCount = 0;
   let missingCount = 0;
+  let archivedConversationCount = 0;
+  let archivedConversationBytes = 0;
 
   for (const project of rawProjects) {
     const projectRepos = collectGitReposFromProject(project);
@@ -251,6 +292,16 @@ export async function getFullState({ projectsDir, worktreesDir }) {
       });
     }
 
+    const conversations = buildProjectConversationPayload(conversationMap.get(project.id));
+    archivedConversationCount += conversations.archivedCount;
+    archivedConversationBytes += conversations.archivedBytes;
+
+    const lastUpdatedMs =
+      conversations.lastUpdatedMs ?? parseIsoMs(project.raw?.updatedAt) ?? project.mtimeMs;
+    const lastPromptedMs = conversations.lastPromptedMs;
+    const hasCleanup =
+      conversations.archivedCount > 0 || environments.some((e) => e.state !== 'clean');
+
     projects.push({
       id: project.id,
       name: project.name,
@@ -258,6 +309,10 @@ export async function getFullState({ projectsDir, worktreesDir }) {
       mtimeMs: project.mtimeMs,
       projectResources: project.projectResources,
       environments,
+      conversations,
+      lastUpdatedMs,
+      lastPromptedMs,
+      hasCleanup,
     });
   }
 
@@ -284,6 +339,8 @@ export async function getFullState({ projectsDir, worktreesDir }) {
       unpushedCount,
       missingCount,
       cruftCount,
+      archivedConversationCount,
+      archivedConversationBytes,
     },
   };
 }
