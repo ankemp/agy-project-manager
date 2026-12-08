@@ -204,13 +204,13 @@ function syncCruftSelections(cruft) {
   );
 }
 
-async function fetchState({ silent = false } = {}) {
+async function fetchState({ silent = false, preserveError = false } = {}) {
   if (!state.data && !silent) {
     state.loading = true;
   } else {
     state.refreshing = true;
   }
-  state.error = null;
+  if (!preserveError) state.error = null;
   renderHeaderControls();
   if (!state.data) renderContent();
 
@@ -218,6 +218,9 @@ async function fetchState({ silent = false } = {}) {
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
     if (res?.isError) {
       throw new Error(res?.content?.[0]?.text || 'Failed to load project state');
+    }
+    if (!res?.structuredContent || typeof res.structuredContent !== 'object') {
+      throw new Error('Invalid empty state response from server');
     }
     state.data = res.structuredContent;
     syncCruftSelections(state.data?.cruft);
@@ -251,7 +254,6 @@ function openModal(modalData) {
   state.lastFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   state.inlineConfirm = null;
   state.modal = modalData;
-  renderContent();
   renderModal();
   const cancelBtn = document.getElementById('modal-cancel-btn');
   if (cancelBtn) cancelBtn.focus();
@@ -276,7 +278,7 @@ async function handlePruneMissingEnv(project, env) {
     const sc = res?.structuredContent || {};
     if (sc.error === 'MTIME_CONFLICT') {
       state.error = 'Project JSON was modified externally. Refreshed latest state — please retry.';
-      await fetchState({ silent: true });
+      await fetchState({ silent: true, preserveError: true });
       return;
     }
     if (res?.isError || !sc.ok) {
@@ -317,7 +319,7 @@ async function submitDeleteEnvironment({ projectId, envId, envName, expectedMtim
       state.modal = null;
       state.inlineConfirm = null;
       state.error = 'Project JSON was modified externally. Refreshed latest state — please retry.';
-      await fetchState({ silent: true });
+      await fetchState({ silent: true, preserveError: true });
       return;
     }
 
@@ -341,6 +343,7 @@ async function submitDeleteEnvironment({ projectId, envId, envName, expectedMtim
     addBranchErrors(sc.branchDeleteErrors);
 
     if (res?.isError || (!sc.ok && !sc.jsonUpdated)) {
+      state.modal = null;
       state.error = sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
       return;
     }
@@ -354,12 +357,17 @@ async function submitDeleteEnvironment({ projectId, envId, envName, expectedMtim
     } else {
       showToast(`Deleted environment '${envName}'.`);
     }
-    await fetchState({ silent: true });
+    await fetchState({ silent: true, preserveError: Boolean(!sc.ok && sc.error) });
   } catch (err) {
+    state.modal = null;
     state.error = err?.message || `Failed to delete environment '${envName}'.`;
   } finally {
     state.busyKey = null;
     render();
+    if (state.modal) {
+      const cancelBtn = document.getElementById('modal-cancel-btn');
+      if (cancelBtn) cancelBtn.focus();
+    }
   }
 }
 
@@ -394,6 +402,7 @@ async function submitDeleteUnreferencedWorktree({ worktree, force, deleteBranch 
     addBranchErrors(sc.branchDeleteErrors);
 
     if (res?.isError || !sc.ok) {
+      state.modal = null;
       state.error = sc.error || res?.content?.[0]?.text || 'Failed to remove unreferenced worktree';
       return;
     }
@@ -408,10 +417,15 @@ async function submitDeleteUnreferencedWorktree({ worktree, force, deleteBranch 
     }
     await fetchState({ silent: true });
   } catch (err) {
+    state.modal = null;
     state.error = err?.message || 'Failed to remove unreferenced worktree';
   } finally {
     state.busyKey = null;
     render();
+    if (state.modal) {
+      const cancelBtn = document.getElementById('modal-cancel-btn');
+      if (cancelBtn) cancelBtn.focus();
+    }
   }
 }
 
@@ -477,7 +491,7 @@ async function handleCleanupCruft(backupPaths, emptyDirPaths) {
     } else {
       showToast(`Cleaned ${deletedCount} cruft item(s).`);
     }
-    await fetchState({ silent: true });
+    await fetchState({ silent: true, preserveError: errors.length > 0 });
   } catch (err) {
     state.error = err?.message || 'Failed to clean cruft items';
   } finally {
@@ -516,6 +530,7 @@ function renderWorktreeDetails(wt) {
     el('div', { className: 'worktree-top' }, [
       renderBadge(wt.state),
       branchText ? el('span', { className: 'mono', textContent: branchText }) : null,
+      wt.isDetached ? renderBadge('info', 'detached') : null,
       wt.isProtectedBranch ? renderBadge('info', 'protected') : null,
       !wt.inContainment && wt.exists
         ? renderBadge('info', 'Unlinks from JSON only; folder on disk is kept')
@@ -805,9 +820,11 @@ function renderUnreferencedWorktreeRow(wt) {
           renderBadge(wt.state),
           wt.branch ? el('span', { className: 'mono', textContent: wt.branch }) : null,
           wt.isDetached ? el('span', { className: 'mono', textContent: 'detached HEAD' }) : null,
+          wt.isDetached ? renderBadge('info', 'detached') : null,
           wt.isProtectedBranch ? renderBadge('info', 'protected') : null,
           ...metrics.map((m) => el('span', { className: 'hint-text stat-num', textContent: m })),
         ]),
+        wt.error ? el('div', { className: 'hint-text', textContent: wt.error }) : null,
         el('span', { className: 'path-text mono', title: wt.path, textContent: wt.path }),
       ]),
       el('div', { className: 'env-actions' }, [
@@ -1117,6 +1134,7 @@ function renderBanners() {
             el('button', {
               type: 'button',
               className: 'btn btn-secondary btn-xs',
+              disabled: state.loading || state.refreshing || Boolean(state.busyKey),
               textContent: 'Retry Refresh',
               onClick: () => fetchState({ silent: true }),
             }),
@@ -1327,21 +1345,30 @@ function renderModal() {
           el('div', { className: 'worktree-top' }, [
             renderBadge(wt.state),
             el('span', { className: 'mono', textContent: branchLabel }),
+            wt.isDetached ? renderBadge('info', 'detached') : null,
             !wt.inContainment && wt.exists
               ? renderBadge('info', 'Unlinks from JSON only; folder on disk is kept')
               : null,
           ]),
           metrics.length > 0
             ? el('div', { className: 'hint-text stat-num', textContent: metrics.join(' · ') })
-            : el('div', {
-                className: 'hint-text',
-                textContent:
-                  wt.state === 'non-git'
-                    ? 'Non-git directory inside containment (will be deleted with rm -rf).'
-                    : wt.state === 'missing'
-                      ? 'Missing on disk (stale git worktree metadata will be pruned).'
-                      : 'No modified, untracked, or unpushed changes.',
-              }),
+            : !wt.inContainment && wt.exists
+              ? el('div', {
+                  className: 'hint-text',
+                  textContent: 'Out-of-containment folder (unlinks from JSON only; folder on disk is kept).',
+                })
+              : wt.state === 'error'
+                ? null
+                : el('div', {
+                    className: 'hint-text',
+                    textContent:
+                      wt.state === 'non-git'
+                        ? 'Non-git directory inside containment (will be deleted with rm -rf).'
+                        : wt.state === 'missing'
+                          ? 'Missing on disk (stale git worktree metadata will be pruned).'
+                          : 'No modified, untracked, or unpushed changes.',
+                  }),
+          wt.error ? el('div', { className: 'hint-text', textContent: wt.error }) : null,
           el('span', {
             className: 'path-text mono',
             title: wt.path || wt.folderUri,
