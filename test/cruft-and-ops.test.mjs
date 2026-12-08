@@ -460,6 +460,10 @@ test('getFullState attaches per-project conversations, timestamps, hasCleanup, a
     assert.ok(withConv.conversations.archivedBytes >= 1500);
     assert.equal(withConv.conversations.archivedConversations.length, 1);
     assert.equal('descendantIds' in withConv.conversations.archivedConversations[0], false);
+    assert.deepEqual(
+      Object.keys(withConv.conversations.archivedConversations[0]).sort(),
+      ['archivedAtMs', 'diskBytes', 'isRunning'],
+    );
     assert.equal(withConv.lastUpdatedMs, Date.parse('2026-12-08T10:00:00.000Z'));
     assert.equal(withConv.lastPromptedMs, Date.parse('2026-12-08T09:45:00.000Z'));
     assert.equal(withConv.hasCleanup, true);

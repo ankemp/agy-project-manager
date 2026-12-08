@@ -272,3 +272,82 @@ test('purgeArchivedConversations reports mixed method when service succeeds for 
     await sandbox.cleanup();
   }
 });
+
+test('deleteConversationViaService preserves https:// scheme and defaults bare address to http://', async () => {
+  const calledUrls = [];
+  const httpsRes = await deleteConversationViaService('c-https', {
+    lsAddress: 'https://127.0.0.1:8443/',
+    csrfToken: 'tok',
+    fetchImpl: async (url) => {
+      calledUrls.push(url);
+      return { ok: true, status: 200 };
+    },
+  });
+  assert.equal(httpsRes.ok, true);
+  assert.equal(
+    calledUrls[0],
+    'https://127.0.0.1:8443/product.v1.ConversationService/DeleteConversation'
+  );
+  assert.ok(calledUrls[0].startsWith('https://127.0.0.1:8443/'));
+
+  const httpRes = await deleteConversationViaService('c-http', {
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async (url) => {
+      calledUrls.push(url);
+      return { ok: true, status: 200 };
+    },
+  });
+  assert.equal(httpRes.ok, true);
+  assert.equal(
+    calledUrls[1],
+    'http://127.0.0.1:9999/product.v1.ConversationService/DeleteConversation'
+  );
+});
+
+test('deleteConversationFiles skips internal symlinks inside antigravityDir without deleting targets', async () => {
+  const sandbox = await createTestSandbox();
+  try {
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    const targetPath = path.join(sandbox.rootDir, 'conversations', 'keep-me.db');
+    await fs.writeFile(targetPath, 'important-db-data', 'utf8');
+    const symlinkPath = path.join(sandbox.rootDir, 'conversations', 'c-symlink.db');
+    await fs.symlink(targetPath, symlinkPath);
+
+    const res = await deleteConversationFiles(sandbox.rootDir, ['c-symlink']);
+    assert.equal(res.errors.length, 0);
+    assert.equal(res.deletedPaths.length, 0);
+    assert.equal(res.freedBytes, 0);
+    assert.equal(await fs.readFile(targetPath, 'utf8'), 'important-db-data');
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('deleteConversationFiles preserves annotations/<id>.pbtxt if an earlier artifact fails to delete', async () => {
+  const sandbox = await createTestSandbox();
+  try {
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.mkdir(path.join(sandbox.rootDir, 'annotations'), { recursive: true });
+    const dbPath = path.join(sandbox.rootDir, 'conversations', 'c-partial.db');
+    const pbtxtPath = path.join(sandbox.rootDir, 'annotations', 'c-partial.pbtxt');
+    await fs.writeFile(dbPath, Buffer.alloc(256));
+    await fs.writeFile(pbtxtPath, 'archived:true', 'utf8');
+
+    const res = await deleteConversationFiles(sandbox.rootDir, ['c-partial'], {
+      rmImpl: async (targetPath, options) => {
+        if (targetPath.endsWith('c-partial.db')) {
+          throw new Error('EPERM: locked');
+        }
+        return fs.rm(targetPath, options);
+      },
+    });
+
+    assert.equal(res.errors.length, 1);
+    assert.match(res.errors[0].message, /EPERM: locked/);
+    assert.equal(await fs.readFile(pbtxtPath, 'utf8'), 'archived:true');
+    await fs.access(dbPath);
+  } finally {
+    await sandbox.cleanup();
+  }
+});

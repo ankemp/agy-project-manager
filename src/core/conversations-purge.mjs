@@ -2,6 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafeContainedPath } from './paths.mjs';
 import {
+  buildConversationArtifactPaths,
+  safeLstat,
+  measureArtifactBytes,
   loadProjectConversations,
   computeConversationDiskBytes,
   isSafeConversationId,
@@ -57,15 +60,14 @@ export async function deleteConversationViaService(conversationId, opts = {}) {
     return { ok: false, fallbackAllowed: true, error: 'FETCH_UNAVAILABLE' };
   }
 
-  const normalizedAddress = String(lsAddress)
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/\/+$/, '');
-  if (!normalizedAddress) {
+  const trimmedAddress = String(lsAddress).trim().replace(/\/+$/, '');
+  const hasScheme = /^https?:\/\//i.test(trimmedAddress);
+  const baseUrl = hasScheme ? trimmedAddress : `http://${trimmedAddress}`;
+  if (!trimmedAddress.replace(/^https?:\/\//i, '')) {
     return { ok: false, fallbackAllowed: true, error: 'LS_UNAVAILABLE' };
   }
 
-  const url = `http://${normalizedAddress}/product.v1.ConversationService/DeleteConversation`;
+  const url = `${baseUrl}/product.v1.ConversationService/DeleteConversation`;
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
@@ -95,71 +97,17 @@ export async function deleteConversationViaService(conversationId, opts = {}) {
   }
 }
 
-async function safeLstat(targetPath) {
-  try {
-    return await fs.lstat(targetPath);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      return null;
-    }
-    throw err;
-  }
-}
-
-async function measureDirectoryBytes(dirPath, rootDir) {
-  const safeDir = assertSafeContainedPath(dirPath, rootDir);
-  const entries = await fs.readdir(safeDir, { withFileTypes: true });
-  let total = 0;
-
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
-    const childPath = assertSafeContainedPath(path.join(safeDir, entry.name), rootDir);
-    if (entry.isDirectory()) {
-      total += await measureDirectoryBytes(childPath, rootDir);
-    } else if (entry.isFile()) {
-      const stat = await safeLstat(childPath);
-      if (stat && !stat.isSymbolicLink() && stat.isFile()) {
-        total += stat.size;
-      }
-    }
-  }
-
-  return total;
-}
-
-async function measurePathBytes(safePath, stat, rootDir) {
-  if (stat.isSymbolicLink()) {
-    return 0;
-  }
-  if (stat.isFile()) {
-    return stat.size;
-  }
-  if (stat.isDirectory()) {
-    return measureDirectoryBytes(safePath, rootDir);
-  }
-  return 0;
-}
-
-function buildCandidatePaths(antigravityDir, id) {
-  return [
-    path.join(antigravityDir, 'conversations', `${id}.db`),
-    path.join(antigravityDir, 'conversations', `${id}.db-shm`),
-    path.join(antigravityDir, 'conversations', `${id}.db-wal`),
-    path.join(antigravityDir, 'annotations', `${id}.pbtxt`),
-    path.join(antigravityDir, 'presence', `${id}.lock`),
-    path.join(antigravityDir, 'brain', id),
-  ];
-}
-
 /**
  * Safely delete all on-disk artifacts for the given conversation IDs inside antigravityDir.
+ * Skips symlinks without dereferencing their targets, and preserves annotations/<id>.pbtxt
+ * if any prior artifact deletion for that conversation fails.
  * @param {string} antigravityDir
  * @param {string[]} conversationIds
+ * @param {{ rmImpl?: typeof fs.rm }} [opts]
  * @returns {Promise<{ deletedPaths: string[], freedBytes: number, errors: Array<{ path: string, message: string }> }>}
  */
-export async function deleteConversationFiles(antigravityDir, conversationIds) {
+export async function deleteConversationFiles(antigravityDir, conversationIds, opts = {}) {
+  const { rmImpl = fs.rm } = opts || {};
   const deletedPaths = [];
   let freedBytes = 0;
   const errors = [];
@@ -190,18 +138,28 @@ export async function deleteConversationFiles(antigravityDir, conversationIds) {
       continue;
     }
 
-    for (const candidate of buildCandidatePaths(antigravityDir, id)) {
+    const candidates = buildConversationArtifactPaths(antigravityDir, id);
+    let hadErrorForId = false;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const isAnnotation = i === candidates.length - 1;
+      if (isAnnotation && hadErrorForId) {
+        continue;
+      }
+
       try {
-        const safePath = assertSafeContainedPath(candidate, antigravityDir);
-        const stat = await safeLstat(safePath);
-        if (!stat) {
+        const lexicalStat = await safeLstat(candidate);
+        if (!lexicalStat || lexicalStat.isSymbolicLink()) {
           continue;
         }
-        const bytes = await measurePathBytes(safePath, stat, antigravityDir);
-        await fs.rm(safePath, { recursive: true, force: true });
+        const safePath = assertSafeContainedPath(candidate, antigravityDir);
+        const bytes = await measureArtifactBytes(candidate, antigravityDir);
+        await rmImpl(safePath, { recursive: true, force: true });
         deletedPaths.push(safePath);
         freedBytes += bytes;
       } catch (err) {
+        hadErrorForId = true;
         errors.push({ path: candidate, message: err?.message || String(err) });
       }
     }
@@ -243,54 +201,39 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   const antigravityDir =
     config?.antigravityDir || (config?.worktreesDir ? path.dirname(config.worktreesDir) : null);
 
+  const buildPurgeResult = (fields) => ({
+    ok: true,
+    dryRun,
+    projectId,
+    cutoffMs,
+    matchedCount: 0,
+    matchedBytes: 0,
+    skippedRunningCount: 0,
+    deletedCount: 0,
+    freedBytes: 0,
+    method: 'none',
+    errors: [],
+    ...fields,
+  });
+
   if (!antigravityDir) {
-    return {
+    return buildPurgeResult({
       ok: false,
-      dryRun,
-      projectId,
-      cutoffMs,
-      matchedCount: 0,
-      matchedBytes: 0,
-      skippedRunningCount: 0,
-      deletedCount: 0,
-      freedBytes: 0,
-      method: 'none',
       errors: [{ conversationId: '', message: 'antigravityDir is required' }],
-    };
+    });
   }
 
   if (!projectId) {
-    return {
+    return buildPurgeResult({
       ok: false,
-      dryRun,
-      projectId,
-      cutoffMs,
-      matchedCount: 0,
-      matchedBytes: 0,
-      skippedRunningCount: 0,
-      deletedCount: 0,
-      freedBytes: 0,
-      method: 'none',
       errors: [{ conversationId: '', message: 'projectId is required' }],
-    };
+    });
   }
 
   const conversationMap = await loadProjectConversations(antigravityDir);
   const projectSummary = conversationMap.get(projectId);
   if (!projectSummary) {
-    return {
-      ok: true,
-      dryRun,
-      projectId,
-      cutoffMs,
-      matchedCount: 0,
-      matchedBytes: 0,
-      skippedRunningCount: 0,
-      deletedCount: 0,
-      freedBytes: 0,
-      method: 'none',
-      errors: [],
-    };
+    return buildPurgeResult({});
   }
 
   let skippedRunningCount = 0;
@@ -310,19 +253,11 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   const matchedBytes = toPurge.reduce((sum, conv) => sum + (conv.diskBytes || 0), 0);
 
   if (dryRun || matchedCount === 0) {
-    return {
-      ok: true,
-      dryRun,
-      projectId,
-      cutoffMs,
+    return buildPurgeResult({
       matchedCount,
       matchedBytes,
       skippedRunningCount,
-      deletedCount: 0,
-      freedBytes: 0,
-      method: 'none',
-      errors: [],
-    };
+    });
   }
 
   const lsAddress = env?.ANTIGRAVITY_LS_ADDRESS;
@@ -381,11 +316,8 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
     }
   }
 
-  return {
+  return buildPurgeResult({
     ok: errors.length === 0,
-    dryRun,
-    projectId,
-    cutoffMs,
     matchedCount,
     matchedBytes,
     skippedRunningCount,
@@ -393,5 +325,5 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
     freedBytes,
     method: resolvePurgeMethod(serviceCount, diskCount),
     errors,
-  };
+  });
 }

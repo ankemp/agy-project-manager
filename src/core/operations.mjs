@@ -54,7 +54,7 @@ function buildProjectConversationPayload(rawConv) {
     lastUpdatedMs: rawConv.lastUpdatedMs,
     lastPromptedMs: rawConv.lastPromptedMs,
     archivedConversations: rawConv.archivedConversations.map(
-      ({ descendantIds: _descendantIds, ...rest }) => rest,
+      ({ archivedAtMs, diskBytes, isRunning }) => ({ archivedAtMs, diskBytes, isRunning }),
     ),
   };
 }
