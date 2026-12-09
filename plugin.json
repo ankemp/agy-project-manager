@@ -1,7 +1,7 @@
 {
   "name": "agy-project-manager",
   "displayName": "Project Manager",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Inspect Antigravity projects and cleanly delete environments, git worktrees, local branches, orphans, and disk cruft.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

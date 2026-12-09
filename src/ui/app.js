@@ -11,7 +11,7 @@ import {
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
 
-const app = new App({ name: 'AGY Project Manager', version: '0.2.0' }, {});
+const app = new App({ name: 'AGY Project Manager', version: '0.2.1' }, {});
 
 const state = {
   loading: true,
@@ -554,7 +554,7 @@ async function submitPurgeArchived(project, amount, unit) {
 
   try {
     const res = await app.callServerTool({
-      name: 'app_purge_archived_conversations',
+      name: 'app_purge_archived_chats',
       arguments: {
         projectId: project.id,
         amount: parsedAmount,

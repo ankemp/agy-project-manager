@@ -179,7 +179,7 @@ async function handleCleanupCruftTool(config, args) {
 }
 
 /**
- * Execute the app_purge_archived_conversations tool and format partial-failure or success output.
+ * Execute the app_purge_archived_chats tool and format partial-failure or success output.
  *
  * @param {{ projectsDir?: string, worktreesDir?: string, antigravityDir?: string, env?: Record<string, string | undefined> }} config
  * @param {{ projectId: string, amount: number, unit: 'days' | 'weeks' | 'months', dryRun?: boolean }} args
@@ -247,7 +247,7 @@ export function createMcpServer(options = {}) {
 
   const server = new McpServer({
     name: 'agy-project-manager',
-    version: '0.2.0',
+    version: '0.2.1',
   });
 
   server.registerResource(
@@ -414,7 +414,7 @@ export function createMcpServer(options = {}) {
   );
 
   server.registerTool(
-    'app_purge_archived_conversations',
+    'app_purge_archived_chats',
     {
       title: 'Purge Archived Conversations',
       description: 'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',

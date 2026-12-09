@@ -75,9 +75,19 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
         'app_delete_environment',
         'app_prune_orphans',
         'app_cleanup_cruft',
-        'app_purge_archived_conversations',
+        'app_purge_archived_chats',
       ]) {
         assert.deepEqual(byName[name]._meta?.ui?.visibility, ['app'], `${name} must be app-only`);
+      }
+
+      // Antigravity qualifies plugin tools as mcp_<plugin>_<server>_<tool> and enforces ^[a-zA-Z0-9_-]{1,64}$
+      for (const tool of tools) {
+        const qualified = `mcp_agy-project-manager_projects_${tool.name}`;
+        assert.match(
+          qualified,
+          /^[a-zA-Z0-9_-]{1,64}$/,
+          `Qualified tool name "${qualified}" (${qualified.length} chars) must satisfy Antigravity's 64-char limit`,
+        );
       }
 
       // Resource serves text/html;profile=mcp-app and re-reads from disk dynamically
@@ -356,7 +366,7 @@ test('app mutation tools validate mode-specific required fields and execute safe
   }
 });
 
-test('app_purge_archived_conversations supports dryRun preview and contained disk purge', async () => {
+test('app_purge_archived_chats supports dryRun preview and contained disk purge', async () => {
   const sb = await createTestSandbox();
   try {
     const htmlPath = path.join(sb.rootDir, 'app.html');
@@ -403,7 +413,7 @@ test('app_purge_archived_conversations supports dryRun preview and contained dis
 
     try {
       const dryRes = await conn.client.callTool({
-        name: 'app_purge_archived_conversations',
+        name: 'app_purge_archived_chats',
         arguments: {
           projectId: 'p-eps',
           amount: 30,
@@ -419,7 +429,7 @@ test('app_purge_archived_conversations supports dryRun preview and contained dis
       assert.ok(dryRes.structuredContent.matchedBytes > 0);
 
       const purgeRes = await conn.client.callTool({
-        name: 'app_purge_archived_conversations',
+        name: 'app_purge_archived_chats',
         arguments: {
           projectId: 'p-eps',
           amount: 30,
@@ -506,7 +516,7 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
       assert.deepEqual(filteredRes.structuredContent.projects[0].environments, []);
 
       const whitespaceRes = await conn.client.callTool({
-        name: 'app_purge_archived_conversations',
+        name: 'app_purge_archived_chats',
         arguments: {
           projectId: '   ',
           amount: 30,
