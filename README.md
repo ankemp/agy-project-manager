@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **This repository has been archived and moved to the [agy-plugins](https://github.com/ankemp/agy-plugins) monorepo.**
+> Ongoing development, releases, and installation instructions now live at [`ankemp/agy-plugins/plugins/agy-project-manager`](https://github.com/ankemp/agy-plugins/tree/main/plugins/agy-project-manager).
+
 # AGY Project Manager (`agy-project-manager`)
 
 Manage Antigravity project environments, git worktrees, local branches, and leftover disk cruft from a single-process MCP App plugin.
